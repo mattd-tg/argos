@@ -1,3 +1,5 @@
+import type { RequestHandler } from "express";
+
 import config from "@/config";
 import { boom } from "@/util/error";
 
@@ -9,3 +11,9 @@ export function assertNativeLoginAllowed(): void {
     });
   }
 }
+
+/** `assertNativeLoginAllowed` as middleware, to run before any other check. */
+export const rejectNativeLogin: RequestHandler = (_req, _res, next) => {
+  assertNativeLoginAllowed();
+  next();
+};

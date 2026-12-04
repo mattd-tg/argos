@@ -12,7 +12,7 @@ import {
   type OAuthProvider,
 } from "@/auth/callback-binding";
 import { completeLogin, type AuthPayload } from "@/auth/login";
-import { assertNativeLoginAllowed } from "@/auth/native-login";
+import { rejectNativeLogin } from "@/auth/native-login";
 import type { AuthSessionPayload } from "@/auth/payload";
 import { consumeSamlAuthCode, createSamlAuthCode } from "@/auth/saml";
 import { safeSessionAuthFromExpressReq } from "@/auth/session-request";
@@ -82,10 +82,10 @@ function withOAuth(
     allowApp,
     allowOnlyPost,
     requireCsrf,
+    rejectNativeLogin,
     express.json(),
     requireCallbackState(method),
     asyncHandler(async (req, res) => {
-      assertNativeLoginAllowed();
       const auth = await safeSessionAuthFromExpressReq(req);
       try {
         const parsed = OAuthBodySchema.parse(req.body);
@@ -225,10 +225,10 @@ router.use(
   allowApp,
   allowOnlyPost,
   requireCsrf,
+  rejectNativeLogin,
   express.json(),
   requireCallbackState("saml"),
   asyncHandler(async (req, res) => {
-    assertNativeLoginAllowed();
     const parsed = SamlBodySchema.parse(req.body);
     const payload = await consumeSamlAuthCode(parsed.code);
     if (!payload) {

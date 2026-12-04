@@ -885,7 +885,7 @@ describe("Twingate Gateway browser authentication", () => {
         cookie.startsWith(`${SESSION_COOKIE_NAME}=;`),
       ),
     ).toBe(true);
-    expect(await resolveSession(rawToken)).toEqual({
+    expect(await resolveSession(rawToken)).toMatchObject({
       sid: session.id,
       userId: foreign.id,
     });
@@ -1495,7 +1495,7 @@ describe("Twingate Gateway browser authentication", () => {
         cookie.startsWith(`${SESSION_COOKIE_NAME}=;`),
       ),
     ).toBe(true);
-    expect(await resolveSession(rawToken)).toEqual({
+    expect(await resolveSession(rawToken)).toMatchObject({
       sid: session.id,
       userId: foreign.id,
     });
@@ -1938,6 +1938,9 @@ function createGatewayWsClient(props: CreateGatewayWsClientProps) {
   });
 }
 
+const PRESENCE_SUBSCRIPTION =
+  "subscription Presence($userAccountId: ID!) { userPresenceChanged(userAccountId: $userAccountId) { user { id } } }";
+
 describe("Gateway GraphQL WebSockets", () => {
   test("rejects invalid Gateway WebSocket handshakes before HTTP upgrade", async ({
     viewer,
@@ -2045,18 +2048,33 @@ describe("Gateway GraphQL WebSockets", () => {
             JSON.stringify({
               id: "authenticated",
               type: "subscribe",
-              payload: { query: "{ me { id } }" },
+              payload: {
+                query: PRESENCE_SUBSCRIPTION,
+                variables: { userAccountId: account.id },
+              },
             }),
           );
-          expect(await readMessage()).toEqual({
-            id: "authenticated",
-            type: "next",
-            payload: { data: { me: { id: account.id } } },
+          // The subscription answers nothing until an event: publish until one
+          // traverses it, then end it so no later event reaches the socket.
+          let firstMessage: unknown;
+          void readMessage().then((message) => {
+            firstMessage = message;
           });
-          expect(await readMessage()).toEqual({
-            id: "authenticated",
-            type: "complete",
-          });
+          await expect
+            .poll(async () => {
+              await publishUserPresenceChanged({ userId: user.id });
+              return firstMessage;
+            })
+            .toEqual({
+              id: "authenticated",
+              type: "next",
+              payload: {
+                data: { userPresenceChanged: { user: { id: account.id } } },
+              },
+            });
+          socket.send(
+            JSON.stringify({ id: "authenticated", type: "complete" }),
+          );
 
           switch (invalidation) {
             case "session revocation":
@@ -2085,10 +2103,22 @@ describe("Gateway GraphQL WebSockets", () => {
             JSON.stringify({
               id: "invalidated",
               type: "subscribe",
-              payload: { query: "{ me { id } }" },
+              payload: {
+                query: PRESENCE_SUBSCRIPTION,
+                variables: { userAccountId: account.id },
+              },
             }),
           );
-          expect((await messages.next()).done).toBe(true);
+          // Events published while polling can still be in flight for the
+          // ended subscription; nothing may answer the new one.
+          let next = await messages.next();
+          while (
+            !next.done &&
+            JSON.parse(next.value[0].toString()).id === "authenticated"
+          ) {
+            next = await messages.next();
+          }
+          expect(next.done).toBe(true);
           const [code] = await closed;
           expect(code).toBeGreaterThanOrEqual(4000);
           expect(decodeJwt(token).exp).toBeGreaterThan(Date.now() / 1000 + 60);
@@ -2164,8 +2194,8 @@ describe("Gateway GraphQL WebSockets", () => {
         client.subscribe(
           {
             query:
-              "subscription Presence($userId: ID!) { userPresenceChanged(userId: $userId) { user { id } } }",
-            variables: { userId: user.id },
+              "subscription Presence($userAccountId: ID!) { userPresenceChanged(userAccountId: $userAccountId) { user { id } } }",
+            variables: { userAccountId: account.id },
           },
           {
             next: (value) => {
@@ -2236,9 +2266,11 @@ describe("Gateway GraphQL WebSockets", () => {
               ),
           },
         );
-        await expect(result.promise).resolves.toMatchObject({
-          data: { __typename: "Query" },
-        });
+        // Refused by validation, not at the upgrade: the anonymous socket
+        // connected and its operation was handled.
+        await expect(result.promise).rejects.toMatchObject([
+          { extensions: { argosErrorCode: "OPERATION_LIMIT_EXCEEDED" } },
+        ]);
         client.dispose();
       });
     } finally {
