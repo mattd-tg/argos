@@ -72,9 +72,13 @@ scheduleCron("project-event-retention", "55 * * * *", (context) =>
   purgeProjectEvents(context.date),
 );
 
-scheduleCron("account-inactivity", "33 * * * *", (context) =>
-  processInactiveAccounts(context.date),
-);
+// The owners' warning is an email: without email, accounts would be deleted
+// with no notice.
+if (config.get("email.enabled")) {
+  scheduleCron("account-inactivity", "33 * * * *", (context) =>
+    processInactiveAccounts(context.date),
+  );
+}
 
 scheduleCron("closed-account-retention", "50 4 * * *", (context) =>
   purgeClosedAccounts(context.date),
