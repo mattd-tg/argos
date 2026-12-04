@@ -1,7 +1,7 @@
 import { invariant } from "@argos/util/invariant";
 
 import type { MediaVersion } from "@/database/models";
-import { getImageKitUrl } from "@/storage";
+import { getCdnUrl } from "@/storage";
 
 import type { MediaEmbedArgs } from "./url";
 
@@ -28,17 +28,16 @@ const POSTER_SEEK_SECONDS = 1;
  * `team` means the branded page (project context, expiry, delete) needs a session.
  */
 export function getMediaFileUrl(version: MediaVersion): string {
-  return getImageKitUrl(version.key);
+  return getCdnUrl(version.key);
 }
 
 /**
  * The URL of a video's poster frame, or `null` for an image.
  *
- * Straight from the CDN once it has served the frame. Until then the CDN does
- * not fail cleanly — it answers `202` with an HTML page for as long as its
- * video processing takes — so the URL goes through Argos, which serves a
- * placeholder until the frame exists and the frame from then on. Whatever
- * renders it, a pull request comment included, shows a picture either way.
+ * Straight from the CDN once it has served the frame. Until then the URL goes
+ * through Argos, which serves a placeholder until the frame exists and the
+ * frame from then on: whatever renders it, a pull request comment included,
+ * shows a picture even when the CDN cannot take a frame.
  */
 export function getMediaPosterUrl(
   version: MediaVersion,
@@ -57,16 +56,17 @@ export function getMediaPosterUrl(
 /**
  * Where the CDN serves a video's poster frame from, ready or not.
  *
- * Derived, not stored: the CDN extracts the frame from the video on request. That
- * means no ffmpeg on our side, no second object to upload, purge, or keep in step
- * with the media key — and a poster that cannot go stale, because it is computed
- * from whatever the key currently points at.
+ * Derived, not stored: the CDN's poster function extracts the frame from the
+ * video on request. No second object to upload, purge, or keep in step with the
+ * media key, and a poster that cannot go stale, because it is computed from
+ * whatever the key currently points at.
  */
 export function getMediaPosterSourceUrl(version: MediaVersion): string {
   invariant(version.isVideo(), "only a video has a poster");
-  const url = new URL(getImageKitUrl(version.key));
-  // ImageKit's video-thumbnail endpoint: `<video-path>/ik-thumbnail.jpg`, with
-  // `so` (start offset, in seconds) choosing the frame.
+  const url = new URL(getCdnUrl(version.key));
+  // ImageKit's video-thumbnail path, which published embeds carry:
+  // `<video-path>/ik-thumbnail.jpg`, with `so` (start offset, in seconds)
+  // choosing the frame.
   url.pathname = `${url.pathname}/ik-thumbnail.jpg`;
   url.searchParams.set("tr", `so-${POSTER_SEEK_SECONDS}`);
   return url.href;
@@ -80,7 +80,7 @@ export function getMediaPosterSourceUrl(version: MediaVersion): string {
  * pair can already see the pixels it marks.
  */
 export function getMediaDiffUrl(key: string): string {
-  return getImageKitUrl(key);
+  return getCdnUrl(key);
 }
 
 /**

@@ -22,8 +22,9 @@ import type {
 } from "objection";
 import z from "zod";
 
+import { AUTH_PROJECT_SOURCES, type AuthProjectSource } from "@/auth/payload";
 import config from "@/config";
-import { SHA1_REGEX } from "@/util/validation";
+import { GIT_COMMIT_SHA_REGEX } from "@/util/validation";
 
 import { Model } from "../util/model";
 import { jobModelSchema, JobStatus, timestampsSchema } from "../util/schemas";
@@ -41,6 +42,15 @@ import { User } from "./User";
 export const BUILD_EXPIRATION_DELAY_MS = 2 * 3600 * 1000; // 2 hours
 
 export type BuildMode = "ci" | "monitoring";
+
+const BUILD_ABORT_REASONS = [
+  "no-plan",
+  "out-of-capacity",
+  "spend-limit",
+] as const;
+
+/** Why a build was aborted: its account could not take more screenshots. */
+export type BuildAbortReason = (typeof BUILD_ABORT_REASONS)[number];
 
 export class Build extends Model {
   static override tableName = "builds";
@@ -78,10 +88,16 @@ export class Build extends Model {
           prHeadCommit: { type: ["string", "null"] },
           githubPullRequestId: { type: ["string", "null"] },
           originPullRequestId: { type: ["string", "null"] },
+          authSource: {
+            anyOf: [
+              { type: "null" },
+              { type: "string", enum: [...AUTH_PROJECT_SOURCES] },
+            ],
+          },
           baseCommit: {
             anyOf: [
               { type: "null" },
-              { type: "string", pattern: SHA1_REGEX.source },
+              { type: "string", pattern: GIT_COMMIT_SHA_REGEX.source },
             ],
           },
           parentCommits: {
@@ -89,7 +105,7 @@ export class Build extends Model {
               { type: "null" },
               {
                 type: "array",
-                items: { type: "string", pattern: SHA1_REGEX.source },
+                items: { type: "string", pattern: GIT_COMMIT_SHA_REGEX.source },
               },
             ],
           },
@@ -124,6 +140,12 @@ export class Build extends Model {
           finalizedAt: { type: ["string", "null"] },
           concludedAt: { type: ["string", "null"] },
           mergeQueue: { type: "boolean" },
+          abortReason: {
+            anyOf: [
+              { type: "null" },
+              { type: "string", enum: [...BUILD_ABORT_REASONS] },
+            ],
+          },
         },
       },
     ],
@@ -143,6 +165,8 @@ export class Build extends Model {
   prHeadCommit!: string | null;
   githubPullRequestId!: string | null;
   originPullRequestId!: string | null;
+  /** The credential that created the build, `null` before it was recorded. */
+  authSource!: AuthProjectSource | null;
   baseCommit!: string | null;
   parentCommits!: string[] | null;
   baseBranch!: string | null;
@@ -153,8 +177,8 @@ export class Build extends Model {
   runId!: string | null;
   runAttempt!: number | null;
   /**
-   * This flag is set to true when a build is submitted from a partial retry in GitHub Actions,
-   * meaning not all test cases were executed.
+   * Set once a partial rerun in GitHub Actions got the shards it did not run
+   * again from the previous run attempt.
    */
   partial!: boolean | null;
   metadata!: BuildMetadata | null;
@@ -162,6 +186,7 @@ export class Build extends Model {
   stats!: BuildStats | null;
   finalizedAt!: string | null;
   concludedAt!: string | null;
+  abortReason!: BuildAbortReason | null;
   /**
    * Build has been created in a merge queue.
    * @see https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue
@@ -539,15 +564,12 @@ export class Build extends Model {
   }
 
   async getUrl({ trx }: { trx?: TransactionOrKnex } = {}) {
-    if (!this.project?.account) {
-      await this.$fetchGraph(
-        "project.account",
-        trx ? { transaction: trx } : undefined,
-      );
-    }
-    invariant(this.project?.account, "account not found");
+    const { project } = await this.$fetchGraph("project.account", {
+      skipFetched: true,
+      ...(trx ? { transaction: trx } : {}),
+    });
 
-    const pathname = `/${this.project.account.slug}/${this.project.name}/builds/${this.number}`;
+    const pathname = `/${project.account.slug}/${project.name}/builds/${this.number}`;
 
     return `${config.get("server.url")}${pathname}`;
   }

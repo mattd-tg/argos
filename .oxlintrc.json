@@ -55,12 +55,10 @@
           "error",
           {
             "assertFunctionNames": [
-              "expect",
-              "expectTypeOf",
+              "expect*",
               "assert",
               "assertType",
-              "expectHttpError",
-              "request.**.expect"
+              "**.expect"
             ]
           }
         ]
@@ -93,6 +91,27 @@
       "jsPlugins": ["./tools/oxlint-plugin-argos.js"],
       "rules": {
         "argos/no-module-relative-paths": "error"
+      }
+    },
+    {
+      "files": ["apps/backend/src/database/models/*.ts"],
+      "excludeFiles": ["**/*.test.ts"],
+      "jsPlugins": ["./tools/oxlint-plugin-argos.js"],
+      "rules": {
+        "argos/relation-matches-schema": "error"
+      }
+    },
+    {
+      "files": ["apps/frontend/src/**", "apps/backend/src/**"],
+      "excludeFiles": [
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/__generated__/**",
+        "apps/frontend/src/gql/**"
+      ],
+      "jsPlugins": ["./tools/oxlint-plugin-argos.js"],
+      "rules": {
+        "argos/no-dashes-in-copy": "error"
       }
     }
   ]

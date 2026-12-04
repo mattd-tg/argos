@@ -4,16 +4,15 @@ import { Media, MediaVersion } from "@/database/models";
 import { boom } from "@/util/error";
 
 import { scheduleMediaDiff } from "./diff-schedule";
-import { inspectMediaObject, MediaContentMismatchError } from "./inspect";
+import { inspectMediaObject, MediaRejectedError } from "./inspect";
 import { deleteUnreferencedMediaObjects, headMediaObject } from "./object";
 import { probeMediaPoster } from "./poster";
 
 /**
- * How long finalizing a video waits for the CDN's poster frame. Enough for
- * ImageKit to extract one from a short recording, so the Markdown handed back
- * and the first pull request comment point straight at it. Past that, the
- * upload goes ahead without it: on 2026-10-29 ImageKit took more than a quarter
- * of an hour, and the poster endpoint covers that.
+ * How long finalizing a video waits for the CDN's poster frame, so the
+ * Markdown handed back and the first pull request comment point straight at
+ * it. Past that, the upload goes ahead without it, and the poster endpoint
+ * covers the gap.
  */
 const POSTER_WAIT_MS = 10_000;
 
@@ -21,9 +20,9 @@ const POSTER_WAIT_MS = 10_000;
  * Mark a version's bytes as landed and make it serveable.
  *
  * Everything here is cheap enough to run inside the request: one `HEAD` for the
- * real size, and one 64 KB ranged read to check the file is what it claims and to
- * pick up an image's dimensions — plus, for a video, a bounded wait for the CDN's
- * poster frame. Nothing touches the bytes — they are served exactly as uploaded,
+ * real size and S3's stored checksum, and one 64 KB ranged read to check the file
+ * is what it claims and to pick up an image's dimensions, plus, for a video, a
+ * bounded wait for the CDN's poster frame. Bytes are served exactly as uploaded,
  * and the CDN derives WebP/AVIF variants and video posters on request. The one
  * background step is the before/after comparison, which produces a separate mask
  * and leaves the upload itself alone.
@@ -54,11 +53,19 @@ export async function finalizeMedia(
     );
   }
 
+  // Other versions may still serve an unverified object, so it is left in place.
+  if (!head.verified) {
+    throw boom(
+      400,
+      "Argos can't verify this file against its SHA-256. Create the media again and upload the file to the new URL.",
+    );
+  }
+
   const inspection = await inspectMediaObject({
     key: version.key,
     declaredContentType: version.mimeType,
   }).catch(async (error: unknown) => {
-    if (error instanceof MediaContentMismatchError) {
+    if (error instanceof MediaRejectedError) {
       // Drop the bytes and refuse. The row stays — with `uploadedAt` still null it
       // is not serveable, and the caller gets told why.
       await deleteUnreferencedMediaObjects({

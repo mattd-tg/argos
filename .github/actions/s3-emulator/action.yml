@@ -1,0 +1,26 @@
+name: "S3 emulator"
+description: >-
+  Point the S3 client at a local emulator when the repository has no AWS
+  credentials, as on a fork. Pair with `secrets.AWS_* || 'test'` for the keys:
+  the SDK refuses to sign without some.
+inputs:
+  aws-access-key-id:
+    description: "secrets.AWS_ACCESS_KEY_ID; empty selects the emulator"
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - name: Start the S3 emulator
+      if: ${{ inputs.aws-access-key-id == '' }}
+      shell: bash
+      run: |
+        docker run --detach --name s3 --publish 9090:9090 \
+          --env COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS=argos-ci-test \
+          adobe/s3mock:5.2.3 > /dev/null
+        printf '%s\n' \
+          AWS_ENDPOINT_URL_S3=http://localhost:9090 \
+          S3_FORCE_PATH_STYLE=true >> "$GITHUB_ENV"
+        until curl --silent --fail --output /dev/null http://localhost:9090; do
+          sleep 1
+        done

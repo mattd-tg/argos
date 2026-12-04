@@ -5,6 +5,7 @@
       "User"
     ],
     "CommentAnchor": [
+      "CommentAreaAnchor",
       "CommentLinesAnchor",
       "CommentPointAnchor"
     ],
@@ -26,7 +27,8 @@
       "TeamMemberConnection",
       "TestChangesConnection",
       "TestConnection",
-      "UserConnection"
+      "UserConnection",
+      "WebhookDeliveryConnection"
     ],
     "Node": [
       "AccountSubscription",
@@ -64,6 +66,7 @@
       "Project",
       "ProjectContributor",
       "ProjectCustomDomain",
+      "ProjectToken",
       "Screenshot",
       "ScreenshotBucket",
       "ScreenshotDiff",
@@ -75,7 +78,9 @@
       "TeamMember",
       "Test",
       "TestChange",
-      "User"
+      "User",
+      "Webhook",
+      "WebhookDelivery"
     ],
     "PullRequest": [
       "GithubPullRequest",

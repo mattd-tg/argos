@@ -1,9 +1,14 @@
 import { invariant } from "@argos/util/invariant";
+import * as Sentry from "@sentry/node";
 
 import { pushBuildNotification } from "@/build-notification";
 import { Build, Project, ScreenshotDiff } from "@/database/models";
 import { claimOverageAlert } from "@/database/services/overage-alert";
-import { getSpendLimitThreshold } from "@/database/services/spend-limit";
+import {
+  checkHasSpendLimit,
+  getSpendLimitAlertData,
+  getSpendLimitThreshold,
+} from "@/database/services/spend-limit";
 import { githubPullRequestJob } from "@/github-pull-request/job";
 import { GITLAB_PROJECT_SYNC_INTERVAL, syncGitlabProject } from "@/gitlab";
 import { createModelJob, UnretryableError } from "@/job-core";
@@ -16,6 +21,7 @@ import { redisLock } from "@/util/redis";
 
 import { concludeBuild } from "./concludeBuild";
 import { createBuildDiffs } from "./createBuildDiffs";
+import { inferDeployment } from "./inferDeployment";
 
 /**
  * Pushes the diffs to the screenshot-diff job queue.
@@ -61,17 +67,14 @@ async function updateUsage(project: Project) {
 
     await updateStripeUsage({ account, screenshots, includedScreenshots });
 
-    if (spendLimitThreshold !== null) {
-      const ownerIds = await account.$getOwnerIds();
+    if (spendLimitThreshold !== null && checkHasSpendLimit(account)) {
       await sendNotification({
         type: "spend_limit",
-        data: {
-          accountName: account.name,
-          accountSlug: account.slug,
-          blockWhenSpendLimitIsReached: account.blockWhenSpendLimitIsReached,
+        data: await getSpendLimitAlertData({
+          account,
           threshold: spendLimitThreshold,
-        },
-        recipients: ownerIds,
+        }),
+        recipients: await account.$getUserIdsWithPermission("billing"),
       });
     }
 
@@ -79,16 +82,14 @@ async function updateUsage(project: Project) {
     // update, the step that can fail and get retried.
     const overageAlert = await claimOverageAlert(account);
     if (overageAlert !== null) {
-      const ownerIds = await account.$getOwnerIds();
       await sendNotification({
         type: "overage_alert",
         data: {
           accountName: account.name,
           accountSlug: account.slug,
-          threshold: overageAlert.threshold,
-          currency: overageAlert.currency,
+          ...overageAlert,
         },
-        recipients: ownerIds,
+        recipients: await account.$getUserIdsWithPermission("billing"),
       });
     }
   });
@@ -146,7 +147,18 @@ export async function performBuild(build: Build) {
     }),
   ]);
 
-  await Promise.all([updateUsage(project), syncStaleGitlabProject(project)]);
+  await Promise.all([
+    updateUsage(project),
+    syncStaleGitlabProject(project),
+    // Retrying the build for it would redo everything else.
+    inferDeployment({ build, project }).catch((error) => {
+      Sentry.captureException(error);
+    }),
+  ]);
 }
 
-export const job = createModelJob("build", Build, performBuild);
+export const job = createModelJob("build", Build, performBuild, {
+  // A build stays pending while its shards upload, and is only pushed once
+  // finalized.
+  queuedAtColumn: "finalizedAt",
+});

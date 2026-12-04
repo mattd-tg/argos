@@ -1,6 +1,7 @@
 import { invariant } from "@argos/util/invariant";
 import gqlTag from "graphql-tag";
 
+import type { AuthViewer } from "@/auth/payload";
 import { type UserPresence } from "@/auth/presence";
 import { subscribeToUserPresenceChanges } from "@/auth/presenceEvents";
 import { listActiveSessions } from "@/auth/session";
@@ -37,12 +38,16 @@ import { sendNotification } from "@/notification";
 import {
   ISignupSource,
   type IResolvers,
+  type ISubscriptionUserPresenceChangedArgs,
   type ITeamUserLevel,
   type IUserType,
 } from "../__generated__/resolver-types";
 import type { Context } from "../context";
 import { deleteAccount, getAdminAccount } from "../services/account";
-import { assertCanViewUserPresence } from "../services/user-presence";
+import {
+  getUserAccount,
+  getViewablePresenceUserId,
+} from "../services/user-presence";
 import { badUserInput, forbidden, unauthenticated } from "../util";
 import { commonAccountResolvers } from "./Account";
 import { paginateResult } from "./PageInfo";
@@ -81,7 +86,7 @@ async function loadVisiblePresence(
  */
 async function resolveAutoJoinTeamId(args: {
   slug: string;
-  user: User;
+  auth: AuthViewer;
 }): Promise<string> {
   // One error for every way this can fail — unknown slug, someone else's team,
   // a personal account. Distinguishing them turned the mutation into an
@@ -94,7 +99,7 @@ async function resolveAutoJoinTeamId(args: {
     throw refuse();
   }
 
-  const permissions = await account.$getPermissions(args.user);
+  const permissions = await account.$getPermissions(args.auth);
   if (!permissions.includes("admin") || !account.teamId) {
     throw refuse();
   }
@@ -175,9 +180,9 @@ export const typeDefs = gql`
     role(accountSlug: String!, projectName: String!): TeamUserLevel
     "Whether the account is a real person or an automated account (e.g. the Argos bot)."
     type: UserType!
-    "Whether the user has staff privileges. Readable only by the user themselves — selecting it on anyone else is an error."
+    "Whether the user has staff privileges. Readable only by the user themselves. Selecting it on anyone else is an error."
     staff: Boolean
-    "Email domain the user can open a team to, so that anyone with a verified address on it joins automatically. Null when they have none. Readable only by the user themselves — selecting it on anyone else is an error."
+    "Email domain the user can open a team to, so that anyone with a verified address on it joins automatically. Null when they have none. Readable only by the user themselves. Selecting it on anyone else is an error."
     eligibleAutoJoinDomain: String
   }
 
@@ -202,7 +207,7 @@ export const typeDefs = gql`
 
   extend type Subscription {
     "Emitted when the given user becomes active again."
-    userPresenceChanged(userId: ID!): UserPresenceChangeEvent!
+    userPresenceChanged(userAccountId: ID!): UserPresenceChangeEvent!
   }
 
   type UserEmail {
@@ -287,7 +292,7 @@ export const resolvers: IResolvers = {
       }
       const account = await getAdminAccount({
         id: args.input.accountId,
-        user: ctx.auth.user,
+        auth: ctx.auth,
       });
       if (account.type !== "user") {
         throw badUserInput(
@@ -302,7 +307,7 @@ export const resolvers: IResolvers = {
       const email = ctx.auth.user.email;
       if (!email) {
         throw badUserInput(
-          "Your account has no primary email — cannot send confirmation",
+          "Your account has no primary email, so Argos cannot send the confirmation.",
         );
       }
       await sendAccountDeletionRequestEmail({ account, email });
@@ -332,7 +337,7 @@ export const resolvers: IResolvers = {
       // Capture the email *before* deletion — afterwards the user is nulled.
       const email = user.email;
       const displayName = account.displayName;
-      await deleteAccount({ id: account.id, user });
+      await deleteAccount({ id: account.id, auth: ctx.auth });
       if (email) {
         try {
           await sendAccountDeletedEmail({ name: displayName, email });
@@ -500,7 +505,7 @@ export const resolvers: IResolvers = {
       const autoJoinTeamId = autoJoinTeamSlug
         ? await resolveAutoJoinTeamId({
             slug: autoJoinTeamSlug,
-            user: auth.user,
+            auth,
           })
         : null;
 
@@ -650,7 +655,7 @@ export const resolvers: IResolvers = {
         ? await ctx.loaders.Project.load(args.projectId)
         : null;
       const permissions = project
-        ? await project.$getPermissions(ctx.auth.user)
+        ? await project.$getPermissions(ctx.auth)
         : [];
       const required =
         ctx.auth.user.id === account.userId ? "view" : "view_settings";
@@ -782,19 +787,15 @@ export const resolvers: IResolvers = {
       // Authorize before opening the stream so an unpermitted subscription is
       // rejected upfront rather than after the first event.
       subscribe: async (_root, args, ctx) => {
-        await assertCanViewUserPresence(args.userId, ctx.auth?.user ?? null);
-        return (async function* () {
-          for await (const change of subscribeToUserPresenceChanges(
-            args.userId,
-          )) {
-            const account = await Account.query().findOne({
-              userId: change.userId,
-            });
-            if (account) {
-              yield { userPresenceChanged: { user: account } };
-            }
-          }
-        })();
+        const userId = await getViewablePresenceUserId(args.userAccountId, ctx);
+        return subscribeToUserPresenceChanges(userId);
+      },
+      resolve: async (
+        _event: unknown,
+        args: ISubscriptionUserPresenceChangedArgs,
+      ) => {
+        const { account } = await getUserAccount(args.userAccountId);
+        return { user: account };
       },
     },
   },

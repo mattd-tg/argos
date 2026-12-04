@@ -4,6 +4,7 @@ import {
   BuildAggregatedStatusSchema,
   BuildConclusionSchema,
 } from "@argos/schemas/build-status";
+import { BuildTypeSchema } from "@argos/schemas/build-type";
 import { invariant } from "@argos/util/invariant";
 import { z } from "zod";
 
@@ -12,15 +13,16 @@ import {
   getNotificationPayload,
   NotificationPayloadSchema,
 } from "@/build-notification";
+import { getBuildCommitSha } from "@/build/commit";
 import { Build, ScreenshotBucket } from "@/database/models";
 import { queryBuilds, resolveBuildsFilters } from "@/database/services/build";
 
+import { GitCommitShaSchema } from "./git";
 import { PageParamsSchema } from "./pagination";
-import { Sha1HashSchema } from "./sha";
 
 export const BuildListParamsSchema = PageParamsSchema.extend({
   head: z.string().min(1).optional(),
-  headSha: Sha1HashSchema.optional(),
+  headSha: GitCommitShaSchema.optional(),
   search: z.string().min(1).optional().meta({
     description:
       "Search builds by name, branch (substring) or commit (prefix).",
@@ -86,7 +88,7 @@ export const BuildIdSchema = z.string().meta({
 
 const BuildGitReferenceSchema = z
   .object({
-    sha: Sha1HashSchema.meta({
+    sha: GitCommitShaSchema.meta({
       description: "The commit SHA",
     }),
     branch: z.string().meta({
@@ -115,6 +117,15 @@ export const BuildSchema = z
     number: z.int().min(1).meta({
       description: "The build number",
       example: 42,
+    }),
+    name: z.string().meta({
+      description:
+        'The build name, which tells apart several builds on one commit. "default" when the build was created without one.',
+      example: "default",
+    }),
+    type: BuildTypeSchema.nullable().meta({
+      description:
+        'How Argos compared the build: "check" against a baseline, "reference" auto-approved (built on an auto-approved branch), "orphan" with no baseline found, "skipped" with nothing compared and always green. Null until Argos compares the build.',
     }),
     head: BuildGitReferenceSchema.meta({
       description: "The head reference of the build",
@@ -223,8 +234,10 @@ export async function serializeBuilds(
     return {
       id: build.id,
       number: build.number,
+      name: build.name,
+      type: build.type,
       head: {
-        sha: build.prHeadCommit ?? compareScreenshotBucket.commit,
+        sha: getBuildCommitSha(build, compareScreenshotBucket),
         branch: compareScreenshotBucket.branch,
       },
       base: baseScreenshotBucket

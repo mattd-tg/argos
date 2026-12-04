@@ -12,11 +12,11 @@
  * runner needs, refusing anything belonging to another account.
  */
 import type { AutomationEvent } from "@argos/schemas/automation-event";
-import { invariant } from "@argos/util/invariant";
 import type { QueryBuilder } from "objection";
 import { z } from "zod";
 
-import type { AutomationActionTypeDef } from "@/automation/actions";
+import type { AuthViewer } from "@/auth/payload";
+import type { AutomationActionTypeDef } from "@/automation/actions/schema";
 import {
   getSlackChannelById,
   getSlackChannelByName,
@@ -30,7 +30,6 @@ import { MsTeamsWebhook } from "../models/MsTeamsWebhook";
 import type { Project } from "../models/Project";
 import { SlackChannel } from "../models/SlackChannel";
 import type { SlackInstallation } from "../models/SlackInstallation";
-import type { User } from "../models/User";
 import { isValidPgBigInt } from "../util/biginteger";
 import { assertProjectAdmin, loadProjectById } from "./project";
 
@@ -150,8 +149,10 @@ export async function resolveAutomationActions(args: {
 
   async function getSlackInstallation(): Promise<SlackInstallation> {
     if (slackInstallation === undefined) {
-      await project.$fetchGraph("account.slackInstallation");
-      slackInstallation = project.account?.slackInstallation ?? null;
+      const { account } = await project.$fetchGraph(
+        "account.slackInstallation",
+      );
+      slackInstallation = account.slackInstallation;
     }
     if (!slackInstallation) {
       throw boom(400, "Slack installation not found for the project account.");
@@ -306,14 +307,28 @@ export function queryAutomationRules(args: {
 }
 
 /**
+ * Whether an event of the project may trigger an automation, so that what its
+ * actions show can be prepared before the event.
+ */
+export async function checkHasActiveAutomationRule(
+  projectId: string,
+): Promise<boolean> {
+  const rule = await queryAutomationRules({ projectId, active: true })
+    .select("id")
+    .limit(1)
+    .first();
+  return Boolean(rule);
+}
+
+/**
  * Load a rule and assert the user administers the project it belongs to.
  */
 export async function getAutomationRuleForAdmin(args: {
   id: string;
-  user: User;
+  auth: AuthViewer;
   /** When set, the rule must belong to this project. */
   projectId?: string;
-}): Promise<AutomationRule> {
+}) {
   // The id reaches us from a URL path or a GraphQL argument, and the column is
   // a bigint: handing Postgres a non-numeric one raises a cast error, which the
   // API surfaces as a 500 carrying the query text. A malformed id is simply a
@@ -337,7 +352,7 @@ export async function getAutomationRuleForAdmin(args: {
 
   await assertProjectAdmin({
     project: automationRule.project,
-    user: args.user,
+    auth: args.auth,
   });
 
   return automationRule;
@@ -345,25 +360,23 @@ export async function getAutomationRuleForAdmin(args: {
 
 export async function createAutomationRule(args: {
   projectId: string;
-  user: User;
+  auth: AuthViewer;
   input: AutomationRuleInput;
 }): Promise<AutomationRule> {
   const project = await loadProjectById(args.projectId);
-  await assertProjectAdmin({ project, user: args.user });
+  await assertProjectAdmin({ project, auth: args.auth });
   const data = await buildAutomationRuleData({ project, input: args.input });
   return AutomationRule.query().insertAndFetch(data);
 }
 
 export async function updateAutomationRule(args: {
   id: string;
-  user: User;
+  auth: AuthViewer;
   projectId?: string;
   input: AutomationRuleInput;
 }): Promise<AutomationRule> {
   const automationRule = await getAutomationRuleForAdmin(args);
   const { project } = automationRule;
-  // `getAutomationRuleForAdmin` fetched it to check permissions.
-  invariant(project, "automation rule project not fetched");
   const data = await buildAutomationRuleData({
     project,
     input: args.input,
@@ -377,7 +390,7 @@ export async function updateAutomationRule(args: {
  */
 export async function deactivateAutomationRule(args: {
   id: string;
-  user: User;
+  auth: AuthViewer;
   projectId?: string;
 }): Promise<AutomationRule> {
   const automationRule = await getAutomationRuleForAdmin(args);

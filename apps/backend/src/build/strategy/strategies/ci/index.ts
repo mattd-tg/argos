@@ -1,23 +1,23 @@
-import { invariant } from "@argos/util/invariant";
-
-import { UnretryableError } from "@/job-core";
-
 import { BuildStrategy } from "../../types";
 import { getCIBase } from "./base";
 import { getCIMergeQueueBase } from "./merge-queue";
 
 export type CIStrategyContext = {
+  /** Whether this build, pushed to `branch`, is auto-approved. */
   checkIsAutoApproved: (branch: string) => boolean;
+  /** Whether the project auto-approves builds of `branch`, whatever the build. */
+  isAutoApprovedBranch: (branch: string) => boolean;
 };
 
 export const CIStrategy: BuildStrategy<CIStrategyContext> = {
   detect: (build) => build.mode === "ci",
   getContext: async (build) => {
-    await build.$fetchGraph("project", { skipFetched: true });
-    invariant(build.project, "no project found", UnretryableError);
-    const isAutoApprovedBranch =
-      await build.project.$getAutoApprovedBranchMatcher();
+    const { project } = await build.$fetchGraph("project", {
+      skipFetched: true,
+    });
+    const isAutoApprovedBranch = await project.$getAutoApprovedBranchMatcher();
     return {
+      isAutoApprovedBranch,
       checkIsAutoApproved: (branch: string) => {
         // If there is a pull request, we never auto-approve the build.
         if (build.githubPullRequestId || build.originPullRequestId) {
@@ -50,13 +50,6 @@ export const CIStrategy: BuildStrategy<CIStrategyContext> = {
       pullRequest = null,
       originPullRequest = null,
     } = richBuild;
-
-    invariant(
-      compareScreenshotBucket,
-      "no compare screenshot bucket found",
-      UnretryableError,
-    );
-    invariant(project, "no project found", UnretryableError);
 
     const args = {
       build,

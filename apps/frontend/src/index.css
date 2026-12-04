@@ -338,9 +338,13 @@
  * be told how focus arrived — see `util/focus-modality`, which publishes it.
  *
  * Use this **only** in `ui/TextInput`.
+ *
+ * Keep `&` outside the `:where()`, unlike `dark` above: the attribute flips on
+ * every switch between mouse and keyboard, and under a universal `*` Chrome
+ * restyles the whole document each time.
  */
 @custom-variant kbd-focus (
-  &:where(html[data-focus-modality="keyboard"] *):focus
+  :where(html[data-focus-modality="keyboard"]) &:focus
 );
 
 /**
@@ -441,6 +445,18 @@
 
 @utility no-scrollbar {
   @apply [scrollbar-width:none] [&::-webkit-scrollbar]:hidden;
+}
+
+/* On a ×3 screen (most iPhones) WebKit floors a 0.5px border to a third of a
+   CSS pixel, and when the box starts on a half pixel its outer and inner edges
+   land on the same device pixel: that side draws nothing. Two device pixels
+   never collapse. */
+@layer base {
+  @media (min-resolution: 3dppx) {
+    :root {
+      --border-width-thin: 0.67px;
+    }
+  }
 }
 
 /* The ground a screenshot is inspected on — the surface `MediaWell` and the

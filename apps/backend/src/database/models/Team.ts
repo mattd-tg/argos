@@ -1,10 +1,14 @@
+import {
+  TeamAuthMethodSchema,
+  type TeamAuthMethod,
+} from "@argos/schemas/team-auth-method";
+import { TeamUserLevelSchema } from "@argos/schemas/team-user-level";
 import { assertNever } from "@argos/util/assertNever";
-import { invariant } from "@argos/util/invariant";
 import type { RelationMappings } from "objection";
 
-import { checkTeamSamlEnforced } from "@/auth/saml";
+import { getAuthMethodForTeam, type AuthViewer } from "@/auth/payload";
+import { getUnmetTeamAuthMethod } from "@/auth/team-auth-method";
 import config from "@/config";
-import { boom } from "@/util/error";
 
 import { generateRandomString } from "../services/crypto";
 import { Model } from "../util/model";
@@ -14,13 +18,43 @@ import { GithubAccount } from "./GithubAccount";
 import { TeamUser } from "./TeamUser";
 import { User } from "./User";
 
-export type GetPermissionsOptions = {
-  /**
-   * Throw if SSO is not enabled.
-   * @boolean
-   */
-  enforceSSO?: boolean;
-};
+/**
+ * How a request reaches a team. A member is kept out like an outsider while
+ * the team requires a sign-in method the request did not go through;
+ * `auth_method_required` lets the entry points tell them which one.
+ */
+export type TeamAccess =
+  | { type: "member"; userLevel: TeamUser["userLevel"] }
+  | { type: "outsider" }
+  | { type: "auth_method_required"; authMethod: TeamAuthMethod };
+
+function getTeamUserLevelPermissions(
+  level: TeamUser["userLevel"],
+): AccountPermission[] {
+  switch (level) {
+    case "owner":
+      return ALL_ACCOUNT_PERMISSIONS;
+    case "billing":
+      return ["billing", "view"];
+    case "member":
+    case "contributor":
+      return ["view"];
+    default:
+      assertNever(level);
+  }
+}
+
+/**
+ * The team roles granted `permission`, so the members it reaches can be
+ * listed with the same rule that guards it.
+ */
+export function getTeamUserLevelsWithPermission(
+  permission: AccountPermission,
+): TeamUser["userLevel"][] {
+  return TeamUserLevelSchema.options.filter((level) =>
+    getTeamUserLevelPermissions(level).includes(permission),
+  );
+}
 
 export class Team extends Model {
   static override tableName = "teams";
@@ -39,6 +73,10 @@ export class Team extends Model {
           samlPurchased: { type: "boolean" },
           staticIpEnabled: { type: "boolean" },
           defaultUserLevel: { type: "string", enum: ["member", "contributor"] },
+          enforcedAuthMethod: {
+            type: ["string", "null"],
+            enum: [...TeamAuthMethodSchema.options, null],
+          },
         },
       },
     ],
@@ -53,6 +91,11 @@ export class Team extends Model {
    */
   staticIpEnabled!: boolean;
   defaultUserLevel!: "member" | "contributor";
+  /**
+   * The sign-in method members must use to reach the team. See
+   * `getUnmetTeamAuthMethod` for when it applies.
+   */
+  enforcedAuthMethod!: TeamAuthMethod | null;
 
   static override get relationMappings(): RelationMappings {
     return {
@@ -108,6 +151,8 @@ export class Team extends Model {
     };
   }
 
+  // The team's account is created with the team, in one transaction.
+  // oxlint-disable-next-line argos/relation-matches-schema
   account?: Account;
   users?: User[];
   owners?: User[];
@@ -137,64 +182,84 @@ export class Team extends Model {
   }
 
   /**
-   * Get permissions for a user in a team.
+   * How `auth` reaches the team. Every permission on a team or its projects
+   * derives from this, which is what makes a required sign-in method hold
+   * everywhere.
    */
-  static async getPermissions(
+  static async getAccess(
     teamId: string,
-    user: User | null,
-    options?: GetPermissionsOptions,
-  ): Promise<AccountPermission[]> {
-    if (!user) {
-      return [];
-    }
-
-    if (user.staff) {
-      return ALL_ACCOUNT_PERMISSIONS;
-    }
-
-    const [teamUser, teamAccount] = await Promise.all([
-      TeamUser.query()
-        .select("id", "userLevel", "lastAuthMethod")
-        .findOne({ userId: user.id, teamId: teamId })
-        .withGraphFetched("team"),
-      options?.enforceSSO
-        ? Account.query()
-            .findOne({ "accounts.teamId": teamId })
-            .withGraphJoined("teamSamlConfig")
-        : null,
-    ]);
+    auth: AuthViewer,
+  ): Promise<TeamAccess> {
+    const teamUser = await TeamUser.query()
+      .select(
+        "team_users.userLevel",
+        "teams.enforcedAuthMethod",
+        "teams.ssoGithubAccountId",
+      )
+      .join("teams", "teams.id", "team_users.teamId")
+      .where("team_users.teamId", teamId)
+      .where("team_users.userId", auth.user.id)
+      .first()
+      .castTo<
+        | (Pick<TeamUser, "userLevel"> &
+            Pick<Team, "enforcedAuthMethod" | "ssoGithubAccountId">)
+        | undefined
+      >();
 
     if (!teamUser) {
-      return [];
+      return { type: "outsider" };
     }
 
-    if (options?.enforceSSO && teamUser.lastAuthMethod !== "saml") {
-      invariant(teamAccount, "Team account not found");
-      if (await checkTeamSamlEnforced(teamAccount)) {
-        throw boom(403, "SAML Single Sign-On required", {
-          code: "SAML_SSO_REQUIRED",
-        });
-      }
+    const unmetAuthMethod = await getUnmetTeamAuthMethod({
+      team: {
+        id: teamId,
+        enforcedAuthMethod: teamUser.enforcedAuthMethod,
+        ssoGithubAccountId: teamUser.ssoGithubAccountId,
+      },
+      userId: auth.user.id,
+      signedInWith: getAuthMethodForTeam(auth, teamId),
+    });
+    if (unmetAuthMethod) {
+      return { type: "auth_method_required", authMethod: unmetAuthMethod };
     }
 
-    switch (teamUser.userLevel) {
-      case "owner":
-        return ALL_ACCOUNT_PERMISSIONS;
-      case "member":
-      case "contributor":
-        return ["view"];
-      default:
-        assertNever(teamUser.userLevel);
-    }
+    return { type: "member", userLevel: teamUser.userLevel };
   }
 
   /**
-   * Get the user IDs of the owners of a team.
+   * Get permissions for a request in a team.
    */
-  static async getOwnerIds(teamId: string): Promise<string[]> {
+  static async getPermissions(
+    teamId: string,
+    auth: AuthViewer | null,
+  ): Promise<AccountPermission[]> {
+    if (!auth) {
+      return [];
+    }
+
+    if (auth.user.staff) {
+      return ALL_ACCOUNT_PERMISSIONS;
+    }
+
+    const access = await Team.getAccess(teamId, auth);
+    if (access.type !== "member") {
+      return [];
+    }
+
+    return getTeamUserLevelPermissions(access.userLevel);
+  }
+
+  /**
+   * Get the user IDs of the team members granted `permission`.
+   */
+  static async getUserIdsWithPermission(
+    teamId: string,
+    permission: AccountPermission,
+  ): Promise<string[]> {
     const teamUsers = await TeamUser.query()
       .select("userId")
-      .where({ teamId, userLevel: "owner" });
+      .where({ teamId })
+      .whereIn("userLevel", getTeamUserLevelsWithPermission(permission));
     return teamUsers.map((teamUser) => teamUser.userId);
   }
 }

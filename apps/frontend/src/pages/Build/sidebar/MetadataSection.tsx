@@ -1,11 +1,17 @@
+import { clsx } from "clsx";
+
+import { useIsPhoneLayout } from "@/containers/Build/PhoneLayout";
 import { ChipContext } from "@/ui/Chip";
 import { Panel, PanelHeader, PanelTitle } from "@/ui/Panel";
 
 import type { Diff } from "../BuildDiffState";
+import { getDiffBrowserVersionChange } from "../metadata/browser/browserVersionChange";
 import { resolveDiffMetadata } from "../metadata/utils";
 import { AnnotationsRow } from "./metadata/AnnotationsRow";
 import { AutomationLibraryRow } from "./metadata/AutomationLibraryRow";
 import { BaselineRow } from "./metadata/BaselineRow";
+import { BrowserVersionRow } from "./metadata/BrowserVersionRow";
+import { DiffConfigRow } from "./metadata/DiffConfigRow";
 import { RepeatRow } from "./metadata/RepeatRow";
 import { RetryRow } from "./metadata/RetryRow";
 import { SdkRow } from "./metadata/SdkRow";
@@ -13,7 +19,6 @@ import { StoryPlayRow } from "./metadata/StoryPlayRow";
 import { StoryRow } from "./metadata/StoryRow";
 import { TagsRow } from "./metadata/TagsRow";
 import { TestRow } from "./metadata/TestRow";
-import { ThresholdRow } from "./metadata/ThresholdRow";
 import { TraceRow } from "./metadata/TraceRow";
 import { UrlRow } from "./metadata/UrlRow";
 import {
@@ -24,7 +29,7 @@ import {
   ViewportRow,
 } from "./metadata/VariantRows";
 
-const CHIP_DEFAULTS = { color: "blank", scale: "sm" } as const;
+export const CHIP_DEFAULTS = { color: "blank", scale: "sm" } as const;
 
 export type MetadataSectionProps = {
   diff: Diff;
@@ -47,6 +52,7 @@ export function MetadataSection(props: MetadataSectionProps) {
     prMerged,
   } = props;
 
+  const isPhone = useIsPhoneLayout();
   const metadata = resolveDiffMetadata(diff);
   const test = metadata?.test ?? null;
   const branch =
@@ -55,21 +61,34 @@ export function MetadataSection(props: MetadataSectionProps) {
       : compareBranch;
 
   return (
-    <Panel className="has-[[data-rows]:empty]:hidden">
-      <PanelHeader>
-        <PanelTitle>Metadata</PanelTitle>
-      </PanelHeader>
+    <Panel className="has-[[data-rows]:empty]:hidden" spacing={!isPhone}>
+      {/* On a phone the sheet's tab already says what the card holds. */}
+      {isPhone ? null : (
+        <PanelHeader>
+          <PanelTitle>Metadata</PanelTitle>
+        </PanelHeader>
+      )}
       <ChipContext value={CHIP_DEFAULTS}>
-        <div data-rows className="flex flex-col gap-1 empty:hidden">
+        <div
+          data-rows
+          className={clsx(
+            "flex flex-col empty:hidden",
+            isPhone ? "divide-y-thin py-1" : "gap-1",
+          )}
+        >
           <SdkRow sdk={metadata?.sdk ?? null} />
           <AutomationLibraryRow
             automationLibrary={metadata?.automationLibrary ?? null}
           />
           <BrowserRow metadata={metadata} />
+          <BrowserVersionRow change={getDiffBrowserVersionChange(diff)} />
           <ViewportRow metadata={metadata} />
           <ColorSchemeRow metadata={metadata} />
           <MediaTypeRow metadata={metadata} />
-          <ThresholdRow threshold={diff.threshold ?? null} />
+          <DiffConfigRow
+            diffConfig={diff.diffConfig ?? null}
+            source={diff.diffConfigSource ?? null}
+          />
           <BaselineRow diff={diff} />
           <RetryRow test={test} />
           <RepeatRow

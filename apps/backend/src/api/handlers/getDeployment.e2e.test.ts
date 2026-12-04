@@ -24,6 +24,9 @@ const test = base.extend<{
     const project = await factory.Project.create({
       accountId: account.id,
       name: "web",
+    });
+    await factory.createProjectToken({
+      projects: [project],
       token: "the-awesome-token",
     });
     await use(project);
@@ -53,7 +56,7 @@ describe("getDeployment", () => {
         .set("Authorization", "Bearer invalid-token")
         .expect((res) => {
           expect(res.body.error).toBe(
-            `Project not found in Argos. If the issue persists, verify your token. (token: "invalid-token").`,
+            "Project not found in Argos. If the issue persists, verify your token.",
           );
         })
         .expect(401);
@@ -81,6 +84,18 @@ describe("getDeployment", () => {
   test("returns 404 when the deployment does not exist", async () => {
     await request(app)
       .get("/deployments/999999")
+      .set("Authorization", "Bearer the-awesome-token")
+      .expect((res) => {
+        expect(res.body.error).toBe("Deployment not found");
+      })
+      .expect(404);
+  });
+
+  test("returns 404 when the deployment id is not a bigint", async ({
+    project: _project,
+  }) => {
+    await request(app)
+      .get("/deployments/00000000-0000-0000-0000-000000000000")
       .set("Authorization", "Bearer the-awesome-token")
       .expect((res) => {
         expect(res.body.error).toBe("Deployment not found");

@@ -9,6 +9,7 @@
         "src/database/bin/*.ts",
         "src/self-host/bin/*.ts",
         "src/database/testing/index.ts",
+        "src/database/testing/sequences.ts",
         "src/database/testing/workers.ts",
         "src/graphql/definitions/*.ts",
         "scripts/*.ts"
@@ -17,8 +18,9 @@
     },
     "infra": {
       "entry": [
-        "scripts/app.ts",
         "lambda/*.ts",
+        "lambda/poster/runtime.ts",
+        "scripts/*.ts",
         "gcp/scripts/{terraform,secrets,deploy}.mjs"
       ],
       "ignore": ["cloudfront-functions/**/*"]
@@ -35,6 +37,6 @@
     "vitest/vitest.e2e.workers.mts",
     "vitest/vitest.unit.config.mts"
   ],
-  "ignoreBinaries": ["stripe", "ngrok", "op"],
+  "ignoreBinaries": ["stripe", "ngrok", "op", "ffmpeg"],
   "ignoreDependencies": ["esbuild"]
 }

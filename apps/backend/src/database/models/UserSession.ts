@@ -1,3 +1,4 @@
+import { AuthMethodSchema, type AuthMethod } from "@argos/schemas/auth-method";
 import type { RelationMappings } from "objection";
 
 import { Model } from "../util/model";
@@ -25,6 +26,11 @@ export class UserSession extends Model {
           city: { type: ["string", "null"] },
           region: { type: ["string", "null"] },
           country: { type: ["string", "null"] },
+          authMethod: {
+            type: ["string", "null"],
+            enum: [...AuthMethodSchema.options, null],
+          },
+          samlTeamId: { type: ["string", "null"] },
         },
       },
     ],
@@ -41,6 +47,13 @@ export class UserSession extends Model {
   city!: string | null;
   region!: string | null;
   country!: string | null;
+  /** How the session was opened. Null on sessions predating the column. */
+  authMethod!: AuthMethod | null;
+  /**
+   * The team whose SAML IdP vouched for the user when the session was opened:
+   * the one team whose SAML enforcement this session satisfies.
+   */
+  samlTeamId!: string | null;
 
   static override get relationMappings(): RelationMappings {
     return {

@@ -10,6 +10,7 @@ import {
   StripeInvoice,
   StripeInvoiceSync,
   Subscription,
+  TeamOutreach,
   TeamUser,
 } from "../apps/backend/src/database/models";
 import {
@@ -619,8 +620,11 @@ staffTest(
     // names the plan under the amount to say so.
     await expect(page.getByText("$875")).toBeVisible();
     // Both Enterprise rows name their plan: the one quoting its contract and
-    // the one falling back to a guess.
-    await expect(page.getByText("Enterprise")).toHaveCount(2);
+    // the one falling back to a guess. Counted in the table, since the staff
+    // tabs name "Enterprise offers" too.
+    await expect(page.getByRole("table").getByText("Enterprise")).toHaveCount(
+      2,
+    );
     // Hexagon is billed nothing at all, and the plan is the only thing that
     // says why — the price cell is an em dash.
     await expect(page.getByText("Open source")).toBeVisible();
@@ -657,15 +661,21 @@ async function createCanceledTeams(input: {
     name: string,
     subscription: Partial<Subscription> & {
       invoices?: number[];
+      /** A bill after the paid ones, whose payment failed. */
+      unpaidInvoice?: number;
       /** Defaults to a month before the first of its monthly bills. */
       createdDaysAgo?: number;
+      /** Days since staff wrote to the team about its cancellation. */
+      contactedDaysAgo?: number;
     },
   ) {
     const slug = `${prefix}-${name.toLowerCase().replaceAll(" ", "-")}`;
     const { account, team } = await createTeamAccount({ slug, name });
     const {
       invoices = [],
+      unpaidInvoice,
       createdDaysAgo = 30 * (invoices.length + 1),
+      contactedDaysAgo,
       ...data
     } = subscription;
     await account.$query().patch({ createdAt: daysFromNow(-createdDaysAgo) });
@@ -682,19 +692,38 @@ async function createCanceledTeams(input: {
       paymentMethodFilled: true,
       ...data,
     });
+    if (contactedDaysAgo !== undefined) {
+      await TeamOutreach.query().insert({
+        createdAt: daysFromNow(-contactedDaysAgo),
+        teamId: team.id,
+        userId: subscriberId,
+        subscriptionId: created.id,
+        type: "cancellation",
+      });
+    }
     // Monthly bills, the most recent last, each one month further back.
+    const bills = [
+      ...invoices.map((amount, index) => ({
+        amount,
+        status: "paid",
+        daysAgo: 30 * (invoices.length - index),
+      })),
+      ...(unpaidInvoice === undefined
+        ? []
+        : [{ amount: unpaidInvoice, status: "uncollectible", daysAgo: 0 }]),
+    ];
     await Promise.all(
-      invoices.map((amount, index) =>
+      bills.map((bill, index) =>
         StripeInvoice.query().insert({
           stripeInvoiceId: `in_${slug}_${index}`,
           stripeCustomerId: `cus_${slug}`,
           stripeSubscriptionId: `sub_${slug}`,
-          stripeCreatedAt: daysFromNow(-30 * (invoices.length - index)),
-          status: "paid",
+          stripeCreatedAt: daysFromNow(-bill.daysAgo),
+          status: bill.status,
           billingReason: "subscription_cycle",
           currency: "eur",
-          total: amount * 100,
-          totalExcludingTax: amount * 100,
+          total: bill.amount * 100,
+          totalExcludingTax: bill.amount * 100,
           creditedAmountExcludingTax: 0,
           refundedAmount: 0,
         }),
@@ -721,7 +750,7 @@ async function createCanceledTeams(input: {
       cancellationReason: "cancellation_requested",
       cancellationFeedback: "switched_service",
       cancellationComment: "Moving to in-house tooling.",
-      staffContactedAt: daysFromNow(-10),
+      contactedDaysAgo: 10,
       invoices: [100, 100],
     }),
     // Billed once a year: the column reads a twelfth of the bill.
@@ -766,6 +795,15 @@ async function createCanceledTeams(input: {
       cancellationReason: "cancellation_requested",
       cancellationFeedback: "too_expensive",
       invoices: [100, 100, 100, 100, 100, 100],
+    }),
+    // The bill that failed was larger than the last one it paid.
+    createTeam("Initech", {
+      status: "canceled",
+      canceledAt: daysFromNow(-3),
+      endDate: daysFromNow(-1),
+      cancellationReason: "payment_failed",
+      invoices: [100, 100],
+      unpaidInvoice: 240,
     }),
     createTeam("Cyberdyne", {
       provider: "github",
@@ -820,7 +858,7 @@ staffTest("staff cancellations", async ({ page, plan, user }, testInfo) => {
     page.getByRole("heading", { name: "Cancellations" }),
   ).toBeVisible();
   await page.getByRole("searchbox").fill(prefix);
-  await expect(page.getByText(/^Showing 6 of \d+ teams$/)).toBeVisible();
+  await expect(page.getByText(/^Showing 7 of \d+ teams$/)).toBeVisible();
   // A trial that ran out on its own is the trial pipeline's.
   await expect(page.getByText("Massive Dynamic")).toBeHidden();
 
@@ -841,6 +879,9 @@ staffTest("staff cancellations", async ({ page, plan, user }, testInfo) => {
     cancellationAmount(1000),
   );
   await expect(page.getByRole("row", { name: /Stark/ })).toContainText("trial");
+  const initech = page.getByRole("row", { name: /Initech/ });
+  await expect(initech).toContainText(cancellationAmount(100));
+  await expect(initech).toContainText(`${cancellationAmount(240)} unpaid`);
 
   await screenshot(page, "staff-cancellations");
 
@@ -851,6 +892,8 @@ staffTest("staff cancellations", async ({ page, plan, user }, testInfo) => {
   await expect(acmeSwitch).toBeChecked();
   await page.reload();
   await page.getByRole("searchbox").fill(prefix);
+  // Until the search applies, the page lists the teams other tests cancel too.
+  await expect(page.getByText(/^Showing 7 of \d+ teams$/)).toBeVisible();
   await expect(
     page
       .getByRole("row", { name: /Acme/ })
@@ -880,6 +923,26 @@ function startOfUTCMonth(offset: number) {
   return new Date(
     Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, 1),
   );
+}
+
+/** One line of a mirrored invoice, in cents, as a sweep writes it. */
+function revenueLine(
+  amount: number,
+  options: {
+    interval: "month" | "year" | null;
+    from: Date;
+    to: Date;
+  },
+) {
+  return {
+    amount,
+    periodStart: options.from.toISOString(),
+    periodEnd: options.to.toISOString(),
+    interval: options.interval,
+    usageType: options.interval === null ? null : "licensed",
+    flatFee: false,
+    proration: false,
+  };
 }
 
 type RevenueBook = {
@@ -994,6 +1057,10 @@ const revenueTest = staffTest.extend<{ revenueBook: RevenueBook }>({
     const lastMonthLater = new Date(
       startOfUTCMonth(-1).getTime() + 12 * 24 * 3600 * 1000,
     );
+    const monthBefore = new Date(
+      startOfUTCMonth(-2).getTime() + 5 * 24 * 3600 * 1000,
+    );
+    const runningAt = new Date();
     await StripeInvoice.query().insert([
       // Two teams billed last month, one of them in dollars: the page states
       // euros, so the row has to show both what Stripe charged and what it
@@ -1002,23 +1069,39 @@ const revenueTest = staffTest.extend<{ revenueBook: RevenueBook }>({
         stripeInvoiceId: `in_${prefix}-kruger-last`,
         stripeCustomerId: `cus_${prefix}-kruger`,
         stripeCreatedAt: lastMonthLater.toISOString(),
+        finalizedAt: lastMonthLater.toISOString(),
         status: "paid",
         billingReason: "subscription_cycle",
         currency: "eur",
         total: 50_000,
         totalExcludingTax: 50_000,
         creditedAmountExcludingTax: 0,
+        lines: [
+          revenueLine(50_000, {
+            interval: "month",
+            from: startOfUTCMonth(-2),
+            to: lastMonthLater,
+          }),
+        ],
       },
       {
         stripeInvoiceId: `in_${prefix}-wernham-last`,
         stripeCustomerId: `cus_${prefix}-wernham`,
         stripeCreatedAt: lastMonth.toISOString(),
+        finalizedAt: lastMonth.toISOString(),
         status: "paid",
         billingReason: "subscription_cycle",
         currency: "usd",
         total: 100_000,
         totalExcludingTax: 100_000,
         creditedAmountExcludingTax: 0,
+        lines: [
+          revenueLine(100_000, {
+            interval: "month",
+            from: startOfUTCMonth(-2),
+            to: lastMonth,
+          }),
+        ],
       },
       // The month before, so the month after it has something to compare
       // against — without it every row's change is an em dash and the column
@@ -1026,36 +1109,51 @@ const revenueTest = staffTest.extend<{ revenueBook: RevenueBook }>({
       {
         stripeInvoiceId: `in_${prefix}-kruger-before`,
         stripeCustomerId: `cus_${prefix}-kruger`,
-        stripeCreatedAt: new Date(
-          startOfUTCMonth(-2).getTime() + 5 * 24 * 3600 * 1000,
-        ).toISOString(),
+        stripeCreatedAt: monthBefore.toISOString(),
+        finalizedAt: monthBefore.toISOString(),
         status: "paid",
         billingReason: "subscription_cycle",
         currency: "eur",
         total: 100_000,
         totalExcludingTax: 100_000,
         creditedAmountExcludingTax: 0,
+        lines: [
+          revenueLine(100_000, {
+            interval: "month",
+            from: startOfUTCMonth(-3),
+            to: monthBefore,
+          }),
+        ],
       },
       // The running month, so the second card has something partial to report.
       {
         stripeInvoiceId: `in_${prefix}-kruger-running`,
         stripeCustomerId: `cus_${prefix}-kruger`,
-        stripeCreatedAt: new Date().toISOString(),
+        stripeCreatedAt: runningAt.toISOString(),
+        finalizedAt: runningAt.toISOString(),
         status: "paid",
         billingReason: "subscription_cycle",
         currency: "eur",
         total: 10_000,
         totalExcludingTax: 10_000,
         creditedAmountExcludingTax: 0,
+        lines: [
+          revenueLine(10_000, {
+            interval: "month",
+            from: startOfUTCMonth(-1),
+            to: runningAt,
+          }),
+        ],
       },
       // A team that has since churned off a yearly contract keeps the renewal
-      // it was sent. Nothing about its subscription says "annual" any more —
-      // only the invoice's own period does — so this is what stands between a
+      // it was sent. Nothing about its subscription says "annual" any more,
+      // only the invoice's own line does, so this is what stands between a
       // year's contract and a twelvefold spike in the month it was raised.
       {
         stripeInvoiceId: `in_${prefix}-sterling-renewal`,
         stripeCustomerId: `cus_${prefix}-sterling`,
         stripeCreatedAt: lastMonth.toISOString(),
+        finalizedAt: lastMonth.toISOString(),
         status: "paid",
         billingReason: "subscription_cycle",
         currency: "eur",
@@ -1064,6 +1162,13 @@ const revenueTest = staffTest.extend<{ revenueBook: RevenueBook }>({
         creditedAmountExcludingTax: 0,
         periodStart: startOfUTCMonth(-13).toISOString(),
         periodEnd: startOfUTCMonth(-1).toISOString(),
+        lines: [
+          revenueLine(4_800_000, {
+            interval: "year",
+            from: startOfUTCMonth(-13),
+            to: startOfUTCMonth(-1),
+          }),
+        ],
       },
       // An annual contract raised last month: it must stay out of that month's
       // monthly figures and be amortized over the year it covers instead.
@@ -1071,6 +1176,7 @@ const revenueTest = staffTest.extend<{ revenueBook: RevenueBook }>({
         stripeInvoiceId: `in_${prefix}-bluth-contract`,
         stripeCustomerId: `cus_${prefix}-bluth`,
         stripeCreatedAt: lastMonth.toISOString(),
+        finalizedAt: lastMonth.toISOString(),
         status: "paid",
         billingReason: "subscription_cycle",
         currency: "eur",
@@ -1079,6 +1185,13 @@ const revenueTest = staffTest.extend<{ revenueBook: RevenueBook }>({
         creditedAmountExcludingTax: 0,
         periodStart: startOfUTCMonth(-1).toISOString(),
         periodEnd: startOfUTCMonth(11).toISOString(),
+        lines: [
+          revenueLine(1_200_000, {
+            interval: "year",
+            from: startOfUTCMonth(-1),
+            to: startOfUTCMonth(11),
+          }),
+        ],
       },
     ]);
 
@@ -1091,11 +1204,9 @@ const revenueTest = staffTest.extend<{ revenueBook: RevenueBook }>({
       completedAt: new Date().toISOString(),
     });
 
-    // The contract covers twelve months from this month's start, so a month
-    // of it is its amount over that stretch, weighted by this month's length.
-    const termMs = startOfUTCMonth(12).getTime() - startOfUTCMonth(0).getTime();
-    const monthMs = startOfUTCMonth(1).getTime() - startOfUTCMonth(0).getTime();
-    const contractPerMonth = revenueAmount((12_000 * monthMs) / termMs, "EUR");
+    // The contract covers twelve calendar months, so a month of it is a
+    // twelfth.
+    const contractPerMonth = revenueAmount(12_000 / 12, "EUR");
 
     const dateFormat = new Intl.DateTimeFormat("en-US", {
       dateStyle: "medium",
@@ -1258,8 +1369,8 @@ revenueTest.describe("staff revenue", () => {
     await page.goto("/staff/revenue");
     await expect(page.getByRole("heading", { name: "Revenue" })).toBeVisible();
 
-    // €500 from one team and $1,000 from the other, the dollars converted at the
-    // page's fixed rate: €500 + €855.
+    // €500 from one team and $1,000 from the other. Stripe settled no dollar
+    // here, so they convert at the page's fixed rate: €500 + €855.
     await expect(
       page.getByText(`${revenueAmount(1355, "EUR")} Monthly`).first(),
     ).toBeVisible();
@@ -1314,8 +1425,7 @@ revenueTest.describe("staff revenue", () => {
     await expect(breakdownRows.nth(1).locator("td").first()).toHaveText("2");
 
     // The contract is listed on its own, with the invoice its figure is read
-    // from and what a month of it comes to — its twelve months are not all the
-    // same length, so the share of this one is what the row reports.
+    // from and what a month of it comes to: a twelfth of the year.
     const contractRow = page
       .getByRole("row")
       .filter({ hasText: revenueBook.contractTeam });
@@ -1352,6 +1462,213 @@ revenueTest.describe("staff revenue", () => {
   });
 });
 
+staffTest("staff enterprise", async ({ page, user }, testInfo) => {
+  test.slow();
+  const prefix = `offer-${getUniqueTestIdentifier(testInfo)}`;
+  const createPlan = (name: string, interval: "month" | "year") =>
+    PlanModel.query().insertAndFetch({
+      name,
+      includedScreenshots: 35_000,
+      usageBased: true,
+      githubSsoIncluded: true,
+      fineGrainedAccessControlIncluded: true,
+      samlIncluded: true,
+      interval,
+    });
+  const [proPlan, monthlyPlan, yearlyPlan, trialPlan] = await Promise.all([
+    createPlan("pro", "month"),
+    createPlan("enterprise", "month"),
+    createPlan("Entreprise Annual", "year"),
+    PlanModel.query().insertAndFetch({
+      name: "enterprise-trial",
+      includedScreenshots: 300_000,
+      usageBased: false,
+      githubSsoIncluded: true,
+      fineGrainedAccessControlIncluded: true,
+      samlIncluded: true,
+      interval: "month",
+    }),
+  ]);
+  // Priced at $0.005 past the 35,000 included, on top of the $100 plan.
+  const common = {
+    planId: proPlan.id,
+    subscriberId: user.user.id,
+    createdDaysAgo: 120,
+    trialEndedDaysAgo: 110,
+    periodStart: daysFromNow(-10),
+    flatPrice: 100,
+  };
+  const [acme, globex, , , oscorp] = await Promise.all([
+    // Offered on the running period: $1,500 so far.
+    createBilledTeam({
+      ...common,
+      slug: `${prefix}-acme`,
+      name: "Acme",
+      screenshotsByClosedPeriod: [35_000],
+      screenshotsInRunningPeriod: 315_000,
+    }),
+    // Offered on the period before, $2,200, while this one starts over.
+    createBilledTeam({
+      ...common,
+      slug: `${prefix}-globex`,
+      name: "Globex",
+      screenshotsByClosedPeriod: [455_000],
+    }),
+    // $925 so far: not offered.
+    createBilledTeam({
+      ...common,
+      slug: `${prefix}-initech`,
+      name: "Initech",
+      screenshotsByClosedPeriod: [35_000],
+      screenshotsInRunningPeriod: 200_000,
+    }),
+    // On a monthly contract: 21,000 of its 35,000 used this month.
+    createBilledTeam({
+      ...common,
+      planId: monthlyPlan.id,
+      slug: `${prefix}-wonka`,
+      name: "Wonka",
+      flatPrice: 900,
+      screenshotsByClosedPeriod: [35_000],
+      screenshotsInRunningPeriod: 21_000,
+    }),
+    // On a yearly contract, 100 days into its term.
+    createBilledTeam({
+      ...common,
+      planId: yearlyPlan.id,
+      slug: `${prefix}-oscorp`,
+      name: "Oscorp",
+      flatPrice: 10_800,
+      periodStart: daysFromNow(-100),
+      screenshotsByClosedPeriod: [],
+      screenshotsInRunningPeriod: 14_000,
+    }),
+  ]);
+  if (!globex.teamId) {
+    throw new Error("team account has no team");
+  }
+  const globexSubscription = await Subscription.query()
+    .findOne({ accountId: globex.id })
+    .throwIfNotFound();
+  await TeamOutreach.query().insert({
+    createdAt: daysFromNow(-3),
+    teamId: globex.teamId,
+    userId: user.user.id,
+    subscriptionId: globexSubscription.id,
+    type: "enterprise_offer",
+  });
+  // Trying Enterprise on the granted trial plan: 45,000 of its 300,000.
+  const { account: gekko } = await createTeamAccount({
+    slug: `${prefix}-gekko`,
+    name: "Gekko",
+  });
+  await gekko.$query().patch({ forcedPlanId: trialPlan.id });
+  const gekkoProject = await createProject({
+    accountId: gekko.id,
+    name: "web",
+  });
+  await ScreenshotBucket.query().insert({
+    name: "default",
+    commit: "029b662f3ae57bae7a215301067262c1e95bbc95",
+    branch: "main",
+    projectId: gekkoProject.id,
+    complete: true,
+    valid: true,
+    screenshotCount: 45_000,
+    storybookScreenshotCount: 0,
+  });
+  // An owner, so the drafted email has someone to go to.
+  const owner = await createUserAccount({
+    email: `${prefix}-jane@example.com`,
+    slug: `${prefix}-jane`,
+    name: "Jane Cooper",
+  });
+  // And one for the yearly contract, which gets the renewal email.
+  const oscorpOwner = await createUserAccount({
+    email: `${prefix}-ola@example.com`,
+    slug: `${prefix}-ola`,
+    name: "Ola Nordmann",
+  });
+  if (!acme.teamId || !oscorp?.teamId) {
+    throw new Error("team account has no team");
+  }
+  await TeamUser.query().insert([
+    { teamId: acme.teamId, userId: owner.user.id, userLevel: "owner" },
+    { teamId: oscorp.teamId, userId: oscorpOwner.user.id, userLevel: "owner" },
+  ]);
+  // Already written to about this renewal.
+  const oscorpSubscription = await Subscription.query()
+    .findOne({ accountId: oscorp.id })
+    .throwIfNotFound();
+  await TeamOutreach.query().insert({
+    teamId: oscorp.teamId,
+    userId: user.user.id,
+    subscriptionId: oscorpSubscription.id,
+    type: "enterprise_renewal",
+  });
+
+  await page.goto("/staff/enterprise");
+  await expect(
+    page.getByRole("heading", { name: "Enterprise", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("searchbox").fill(prefix);
+  await expect(page.getByRole("row", { name: /Acme/ })).toBeVisible();
+  await expect(page.getByText("Initech")).toBeHidden();
+
+  await expect(page.getByRole("row", { name: /Gekko/ })).toContainText(
+    "45K of 300K",
+  );
+  const wonkaRow = page.getByRole("row", { name: /Wonka/ });
+  await expect(wonkaRow).toContainText("$900 / month");
+  await expect(wonkaRow).toContainText("21K of 35K");
+  const oscorpRow = page.getByRole("row", { name: /Oscorp/ });
+  await expect(oscorpRow).toContainText("$10,800 / year");
+  await expect(oscorpRow).toContainText("14K of 35K");
+  await expect(oscorpRow).toContainText("Emailed");
+  await expect(
+    oscorpRow.getByRole("link", { name: "Draft renewal email" }),
+  ).toHaveAttribute(
+    "href",
+    new RegExp(
+      `^mailto:${prefix}-ola@example.com\\?subject=Your%20Argos%20plan%20renews%20on%20`,
+    ),
+  );
+
+  const acmeRow = page.getByRole("row", { name: /Acme/ });
+  await expect(acmeRow).toContainText("$1,500");
+  await expect(acmeRow).toContainText("$100");
+  await expect(
+    acmeRow.getByRole("link", { name: "Draft Enterprise offer email" }),
+  ).toHaveAttribute(
+    "href",
+    new RegExp(
+      `^mailto:${prefix}-jane@example.com\\?subject=A%20better%20price%20for%20Acme%20on%20Argos&`,
+    ),
+  );
+  const globexRow = page.getByRole("row", { name: /Globex/ });
+  await expect(globexRow).toContainText("$2,200");
+  await expect(
+    globexRow.getByRole("switch", { name: "Enterprise offer email sent" }),
+  ).toBeChecked();
+
+  await screenshot(page, "staff-enterprise");
+
+  // The mark is kept on the server, not on the page.
+  const acmeSwitch = acmeRow.getByRole("switch", {
+    name: "Enterprise offer email sent",
+  });
+  await expect(acmeSwitch).not.toBeChecked();
+  await acmeSwitch.click();
+  await expect(acmeSwitch).toBeChecked();
+  await page.reload();
+  await page.getByRole("searchbox").fill(prefix);
+  await expect(
+    page
+      .getByRole("row", { name: /Acme/ })
+      .getByRole("switch", { name: "Enterprise offer email sent" }),
+  ).toBeChecked();
+});
+
 loggedTest("staff pages are refused to regular users", async ({ page }) => {
   // Every staff page, not just one: each owns its own query, so each has to
   // turn the refusal into something a reader can act on rather than into a
@@ -1359,6 +1676,7 @@ loggedTest("staff pages are refused to regular users", async ({ page }) => {
   for (const path of [
     "/staff/teams",
     "/staff/trials",
+    "/staff/enterprise",
     "/staff/cancellations",
     "/staff/revenue",
   ]) {

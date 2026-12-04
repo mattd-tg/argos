@@ -34,6 +34,13 @@ export const CANCELLATION_FEEDBACKS = [
 export type SubscriptionCancellationFeedback =
   (typeof CANCELLATION_FEEDBACKS)[number];
 
+/** The statuses of a subscription the account is still on. */
+export const RUNNING_SUBSCRIPTION_STATUSES: Subscription["status"][] = [
+  "active",
+  "trialing",
+  "past_due",
+];
+
 export class Subscription extends Model {
   static override tableName = "subscriptions";
 
@@ -99,7 +106,6 @@ export class Subscription extends Model {
             ],
           },
           cancellationComment: { type: ["string", "null"] },
-          staffContactedAt: { type: ["string", "null"] },
         },
       },
     ],
@@ -148,11 +154,6 @@ export class Subscription extends Model {
   cancellationFeedback!: SubscriptionCancellationFeedback | null;
   /** What came with that answer, in the subscriber's own words. */
   cancellationComment!: string | null;
-  /**
-   * When a staff member wrote to the team about its cancellation. Cleared when
-   * the cancellation is called off, so a later one starts unmarked.
-   */
-  staffContactedAt!: string | null;
 
   static override get relationMappings(): RelationMappings {
     return {

@@ -1,17 +1,35 @@
+import {
+  TeamAuthMethodSchema,
+  type TeamAuthMethod,
+} from "@argos/schemas/team-auth-method";
 import { invariant } from "@argos/util/invariant";
 import { omitUndefinedValues } from "@argos/util/omitUndefinedValues";
 import { captureException } from "@sentry/node";
 import gqlTag from "graphql-tag";
+import type { TransactionOrKnex } from "objection";
 
 import { getAvatarColor } from "@/account/avatar";
+import {
+  removeAccountAvatar,
+  setAccountAvatarFromUpload,
+} from "@/account/custom-avatar";
+import {
+  checkIsDomainAvatarPending,
+  teamAvatarJob,
+} from "@/account/domain-avatar";
 import { startSession } from "@/auth/login";
 import { assertNativeLoginAllowed } from "@/auth/native-login";
+import { getAuthMethodForTeam, type AuthViewer } from "@/auth/payload";
 import {
   checkHasAccessToSAML,
   getTeamSamlPublicValues,
   parseIdpMetadataXml,
   parseSamlSigningCertificate,
 } from "@/auth/saml";
+import {
+  checkAccountBelongsToTeam,
+  checkTeamAuthMethodAvailable,
+} from "@/auth/team-auth-method";
 import config from "@/config";
 import { transaction } from "@/database";
 import {
@@ -27,12 +45,16 @@ import {
   UserEmail,
   type User,
 } from "@/database/models";
-import { getOrCreateUserByVerifiedEmail } from "@/database/services/account";
+import {
+  getOrCreateUserByVerifiedEmail,
+  parseTeamName,
+} from "@/database/services/account";
 import {
   checkCanBillAddOns,
   checkIsYearlyPlan,
 } from "@/database/services/add-ons";
 import { encryptDeterministic } from "@/database/services/encrypt";
+import { getIsEnterpriseOfferShown } from "@/database/services/enterprise-offer";
 import { setMonthlyReportSubscription } from "@/database/services/monthly-report";
 import { createTeamAccount } from "@/database/services/team";
 import {
@@ -59,7 +81,6 @@ import {
   setTeamMemberLevel,
   type TeamMembersOrder,
 } from "@/database/services/team-member";
-import { claimVerifiedEmail } from "@/database/services/user-email";
 import { formatDiscordLink, notifyDiscord } from "@/discord";
 import { getAppOctokit, getInstallationOctokit } from "@/github/client";
 import {
@@ -67,23 +88,28 @@ import {
   getStaticIpAddresses,
 } from "@/github/static-ip";
 import {
-  createArgosSubscriptionFromStripe,
   createStripeCheckoutSession,
+  createStripeTrialSubscription,
   getCustomerIdFromUserAccount,
-  getDefaultTeamPlanItems,
   getStripeProPlanOrThrow,
-  getSubscriptionData,
   stripe,
+  TRIAL_DAYS,
 } from "@/stripe";
 import { sanitizeEmail } from "@/util/email";
 
 import {
+  ITeamAuthMethod,
   ITeamMembersOrderBy,
   type IResolvers,
   type ITeamDefaultUserLevel,
+  type ITeamMemberResolvers,
   type ITeamUserLevel,
 } from "../__generated__/resolver-types";
-import { deleteAccount, getAdminAccount } from "../services/account";
+import {
+  deleteAccount,
+  getAccountWithPermission,
+  getAdminAccount,
+} from "../services/account";
 import {
   checkUserHasAccessToInstallation,
   getOrCreateGithubAccount,
@@ -134,6 +160,13 @@ export const typeDefs = gql`
       filters: TestsFilterInput
     ): TestConnection!
     avatar: AccountAvatar!
+    """
+    Whether the avatar was set on Argos, uploaded or taken from the team's
+    email domain, rather than inferred from GitHub or drawn from its initial.
+    """
+    hasCustomAvatar: Boolean!
+    "Whether the icon Argos looks up from the creator's email domain may still arrive"
+    avatarPending: Boolean!
     hasForcedPlan: Boolean!
     gitlabAccessToken: String
     gitlabBaseUrl: String
@@ -149,6 +182,8 @@ export const typeDefs = gql`
     blockWhenSpendLimitIsReached: Boolean!
     invoices(after: Int = 0, first: Int = 20): InvoiceConnection!
     upcomingInvoice: UpcomingInvoice
+    "Whether the Billing page offers the team an Enterprise plan: it is on Pro, billed monthly at list prices with no discount, and its current or previous billing period came to $1,500 or more before tax, euros converted at a fixed rate. Always false for members who cannot manage billing."
+    showEnterpriseOffer: Boolean!
 
     me: TeamMember
     members(
@@ -186,6 +221,10 @@ export const typeDefs = gql`
     ssoGithubAccount: GithubAccount
     samlSso: TeamSamlConfig
     samlPurchased: Boolean!
+    "Sign-in method members must use to reach the team, or null when any method works. Only for admins."
+    enforcedAuthMethod: TeamAuthMethod
+    "The method a team can require that the current request meets: Google and GitHub count only with the team's own accounts"
+    viewerAuthMethod: TeamAuthMethod
     "Whether Argos reaches GitHub from its static IP addresses for this team"
     staticIpEnabled: Boolean!
     "Argos's static IP addresses, for the team to add to its GitHub IP allow list"
@@ -204,7 +243,18 @@ export const typeDefs = gql`
     ssoUrl: String!
     signingCertificate: String!
     enabled: Boolean!
-    enforced: Boolean!
+  }
+
+  enum TeamAuthMethod {
+    google
+    github
+    saml
+  }
+
+  input SetTeamEnforcedAuthMethodInput {
+    teamAccountId: ID!
+    "Sign-in method to require from members, or null to accept any method"
+    authMethod: TeamAuthMethod
   }
 
   input ConfigureTeamSamlInput {
@@ -213,7 +263,6 @@ export const typeDefs = gql`
     ssoUrl: String
     signingCertificate: String
     enabled: Boolean
-    enforced: Boolean
   }
 
   input ImportTeamSamlMetadataInput {
@@ -237,6 +286,8 @@ export const typeDefs = gql`
 
   enum TeamUserLevel {
     owner
+    "A member who also manages billing"
+    billing
     member
     contributor
   }
@@ -251,8 +302,7 @@ export const typeDefs = gql`
     user: User!
     level: TeamUserLevel!
     fromSSO: Boolean!
-    lastAuthMethod: String
-    "Whether the member has the monthly report on. It is only sent to the owners of a team on an annual plan."
+    "Whether the member has the monthly report on. It is only sent to the owners and billing members of a team on a usage-based plan."
     receivesMonthlyReport: Boolean!
   }
 
@@ -338,6 +388,12 @@ export const typeDefs = gql`
     redirectUrl: String!
   }
 
+  type JoinTeamResult {
+    team: Team!
+    "Path to send the user to once they have joined: the team, or the welcome page first."
+    redirectPath: String!
+  }
+
   input EnableGitHubSSOOnTeamInput {
     teamAccountId: ID!
     ghInstallationId: Int!
@@ -391,6 +447,16 @@ export const typeDefs = gql`
     teamDomainId: ID!
   }
 
+  input SetTeamAvatarInput {
+    teamAccountId: ID!
+    "The \`key\` of an upload holding the image: PNG, JPEG, WebP or GIF"
+    uploadKey: String!
+  }
+
+  input RemoveTeamAvatarInput {
+    teamAccountId: ID!
+  }
+
   type ImportTeamSamlMetadataResult {
     idpEntityId: String!
     ssoUrl: String!
@@ -421,7 +487,7 @@ export const typeDefs = gql`
       input: RemoveUserFromTeamInput!
     ): RemoveUserFromTeamPayload!
     "Join a team (if the user has an invite)"
-    joinTeam(teamAccountId: ID!): Team!
+    joinTeam(teamAccountId: ID!): JoinTeamResult!
     "Accept an invite"
     acceptInvite(secret: String!): AcceptInvitePayload!
     "Accept a team invite"
@@ -454,10 +520,16 @@ export const typeDefs = gql`
     addTeamDomain(input: AddTeamDomainInput!): Team!
     "Remove a verified email domain from a team"
     removeTeamDomain(input: RemoveTeamDomainInput!): Team!
+    "Set the team's avatar from an uploaded image, cropped to a square"
+    setTeamAvatar(input: SetTeamAvatarInput!): Team!
+    "Remove the avatar set on the team"
+    removeTeamAvatar(input: RemoveTeamAvatarInput!): Team!
     "Extend trial period"
     extendTrial(teamAccountId: ID!): ExtendTrialResult!
     "Create or update team SAML settings"
     configureTeamSaml(input: ConfigureTeamSamlInput!): TeamSamlConfig!
+    "Require members to sign in with a method to reach the team"
+    setTeamEnforcedAuthMethod(input: SetTeamEnforcedAuthMethodInput!): Team!
     "Create or update team SAML settings"
     removeTeamSaml(teamAccountId: ID!): Team!
     "Import IdP metadata xml"
@@ -472,17 +544,28 @@ export const typeDefs = gql`
 `;
 
 /**
- * URL of the welcome page for a team that was just created, sending the user on
- * to the team once the questions are answered or skipped.
+ * Where a user lands on entering a team they just created or joined: the team,
+ * or the welcome page first when they have not been through it yet.
  *
- * The slug is carried explicitly so the page knows which team to offer
- * email-domain auto-join for, rather than guessing from the user's memberships.
+ * `offerAutoJoin` names the team in the welcome URL so the page offers to open
+ * that one to the user's email domain, rather than guessing from their
+ * memberships. Only a team's creator is asked.
  */
-function getWelcomeUrl(input: { teamSlug: string }): string {
-  const url = new URL("/~/welcome", config.get("server.url"));
-  url.searchParams.set("team", input.teamSlug);
-  url.searchParams.set("r", `/${input.teamSlug}`);
-  return url.href;
+function getTeamEntryPath(input: {
+  user: User;
+  teamSlug: string;
+  offerAutoJoin: boolean;
+}): string {
+  const teamPath = `/${input.teamSlug}`;
+  if (input.user.signupSourceAskedAt) {
+    return teamPath;
+  }
+  const searchParams = new URLSearchParams();
+  if (input.offerAutoJoin) {
+    searchParams.set("team", input.teamSlug);
+  }
+  searchParams.set("r", teamPath);
+  return `/~/welcome?${searchParams}`;
 }
 
 /**
@@ -498,11 +581,6 @@ async function addStripeProductToSubscription(input: {
     stripe.products.retrieve(productId),
   ]);
 
-  invariant(
-    stripeSubscription,
-    `Subscription ${stripeSubscriptionId} not found`,
-  );
-  invariant(stripeProduct, `Product ${productId} not found`);
   invariant(
     typeof stripeProduct.default_price === "string",
     "Product default_price is undefined",
@@ -534,12 +612,6 @@ async function removeStripeProductFromSubscription(input: {
     stripe.products.retrieve(productId),
   ]);
 
-  invariant(
-    stripeSubscription,
-    `Subscription ${stripeSubscriptionId} not found`,
-  );
-  invariant(stripeProduct, `Product ${productId} not found`);
-
   const item = stripeSubscription.items.data.find(
     (item) => item.price.product === stripeProduct.id,
   );
@@ -558,8 +630,8 @@ async function removeStripeProductFromSubscription(input: {
  * A team is reachable from any of its public projects, so who belongs to it is
  * only listed to its own members.
  */
-async function assertTeamMember(account: Account, user: User) {
-  const permissions = await account.$getPermissions(user);
+async function assertTeamMember(account: Account, auth: AuthViewer) {
+  const permissions = await account.$getPermissions(auth);
   if (!permissions.includes("view")) {
     throw forbidden();
   }
@@ -578,6 +650,19 @@ function fromGraphQLTeamMembersOrderBy(
   }
 }
 
+/** What `TeamStaffMember` reads off the same membership row, resolved alike. */
+export const teamMemberResolvers: Pick<ITeamMemberResolvers, "user" | "level"> =
+  {
+    user: async (teamUser, _args, ctx) => {
+      const account = await ctx.loaders.AccountFromRelation.load({
+        userId: teamUser.userId,
+      });
+      invariant(account, "account not found");
+      return account;
+    },
+    level: (teamUser) => teamUser.userLevel as ITeamUserLevel,
+  };
+
 export const resolvers: IResolvers = {
   TeamGithubMember: {
     githubAccount: async (githubAccountMember, _args, ctx) => {
@@ -592,14 +677,7 @@ export const resolvers: IResolvers = {
     },
   },
   TeamMember: {
-    user: async (teamUser, _args, ctx) => {
-      const account = await ctx.loaders.AccountFromRelation.load({
-        userId: teamUser.userId,
-      });
-      invariant(account, "account not found");
-      return account;
-    },
-    level: (teamUser) => teamUser.userLevel as ITeamUserLevel,
+    ...teamMemberResolvers,
     fromSSO: async (teamUser, _args, ctx) => {
       const [team, userAccount] = await Promise.all([
         ctx.loaders.Team.load(teamUser.teamId),
@@ -627,6 +705,8 @@ export const resolvers: IResolvers = {
   },
   Team: {
     ...commonAccountResolvers,
+    hasCustomAvatar: (account) => account.avatarKey !== null,
+    avatarPending: (account) => checkIsDomainAvatarPending(account),
     me: async (account, _args, ctx) => {
       invariant(account.teamId, "not a team account");
 
@@ -649,6 +729,58 @@ export const resolvers: IResolvers = {
 
       return teamUser;
     },
+    enforcedAuthMethod: async (account, _args, ctx) => {
+      if (!ctx.auth) {
+        throw unauthenticated();
+      }
+      invariant(account.teamId, "not a team account");
+      const permissions = await ctx.loaders.AccountPermissions.load({
+        account,
+        auth: ctx.auth,
+      });
+      if (!permissions.includes("admin")) {
+        return null;
+      }
+      const team = await ctx.loaders.Team.load(account.teamId);
+      invariant(team);
+      return team.enforcedAuthMethod
+        ? GRAPHQL_TEAM_AUTH_METHODS[team.enforcedAuthMethod]
+        : null;
+    },
+    showEnterpriseOffer: async (account, _args, ctx) => {
+      if (!ctx.auth) {
+        throw unauthenticated();
+      }
+      const permissions = await ctx.loaders.AccountPermissions.load({
+        account,
+        auth: ctx.auth,
+      });
+      if (!permissions.includes("billing")) {
+        return false;
+      }
+      return getIsEnterpriseOfferShown(account);
+    },
+    viewerAuthMethod: async (account, _args, ctx) => {
+      if (!ctx.auth) {
+        throw unauthenticated();
+      }
+      const { teamId } = account;
+      invariant(teamId, "not a team account");
+      const parsed = TeamAuthMethodSchema.safeParse(
+        getAuthMethodForTeam(ctx.auth, teamId),
+      );
+      if (
+        !parsed.success ||
+        !(await checkAccountBelongsToTeam({
+          teamId,
+          userId: ctx.auth.user.id,
+          authMethod: parsed.data,
+        }))
+      ) {
+        return null;
+      }
+      return GRAPHQL_TEAM_AUTH_METHODS[parsed.data];
+    },
     members: async (account, args, ctx) => {
       invariant(account.teamId, "not a team account");
 
@@ -656,7 +788,7 @@ export const resolvers: IResolvers = {
         throw unauthenticated();
       }
 
-      await assertTeamMember(account, ctx.auth.user);
+      await assertTeamMember(account, ctx.auth);
 
       const { first, after, levels, search } = args;
 
@@ -698,7 +830,7 @@ export const resolvers: IResolvers = {
         throw unauthenticated();
       }
 
-      await assertTeamMember(account, ctx.auth.user);
+      await assertTeamMember(account, ctx.auth);
 
       const { first, after, search } = args;
 
@@ -758,7 +890,7 @@ export const resolvers: IResolvers = {
       invariant(account.teamId);
       const [team, permissions] = await Promise.all([
         ctx.loaders.Team.load(account.teamId),
-        Team.getPermissions(account.teamId, ctx.auth.user),
+        Team.getPermissions(account.teamId, ctx.auth),
       ]);
 
       if (!permissions.includes("admin")) {
@@ -775,10 +907,7 @@ export const resolvers: IResolvers = {
       }
 
       invariant(account.teamId, "not a team account");
-      const permissions = await Team.getPermissions(
-        account.teamId,
-        ctx.auth.user,
-      );
+      const permissions = await Team.getPermissions(account.teamId, ctx.auth);
       if (!permissions.includes("admin")) {
         return [];
       }
@@ -806,10 +935,7 @@ export const resolvers: IResolvers = {
         throw unauthenticated();
       }
       invariant(account.teamId);
-      const permissions = await Team.getPermissions(
-        account.teamId,
-        ctx.auth.user,
-      );
+      const permissions = await Team.getPermissions(account.teamId, ctx.auth);
       if (!permissions.includes("admin")) {
         return null;
       }
@@ -892,10 +1018,7 @@ export const resolvers: IResolvers = {
       }
 
       invariant(account.teamId);
-      const permissions = await Team.getPermissions(
-        account.teamId,
-        ctx.auth.user,
-      );
+      const permissions = await Team.getPermissions(account.teamId, ctx.auth);
 
       if (!permissions.includes("admin")) {
         return null;
@@ -973,7 +1096,6 @@ export const resolvers: IResolvers = {
         .findOne({ inviteSecret: encryptDeterministic(args.secret) });
 
       if (team) {
-        invariant(team.account, "Team account not loaded");
         return team.account;
       }
 
@@ -999,12 +1121,14 @@ export const resolvers: IResolvers = {
       let teamAccount;
       try {
         teamAccount = await createTeamAccount({
-          name: args.input.name,
+          name: parseTeamName(args.input.name),
           ownerId: auth.user.id,
         });
       } catch (error) {
         throw toGraphQLError(error);
       }
+
+      await teamAvatarJob.push(teamAccount.id);
 
       if (args.input.autoJoinDomain) {
         invariant(teamAccount.teamId, "team account has no teamId");
@@ -1028,12 +1152,14 @@ export const resolvers: IResolvers = {
 
       const teamUrl = new URL(`/${teamAccount.slug}`, config.get("server.url"))
         .href;
-      // A user who has not been through the welcome page yet lands there first:
-      // it asks how they found Argos and offers to open the team to their email
-      // domain, which needs the team to exist already.
-      const doneUrl = auth.user.signupSourceAskedAt
-        ? teamUrl
-        : getWelcomeUrl({ teamSlug: teamAccount.slug });
+      const doneUrl = new URL(
+        getTeamEntryPath({
+          user: auth.user,
+          teamSlug: teamAccount.slug,
+          offerAutoJoin: true,
+        }),
+        config.get("server.url"),
+      ).href;
 
       const redirectToStripe = async ({ trial }: { trial: boolean }) => {
         const session = await createStripeCheckoutSession({
@@ -1068,23 +1194,11 @@ export const resolvers: IResolvers = {
       // Register the Stripe customer id to the team account
       await teamAccount.$query().patchAndFetch({ stripeCustomerId });
 
-      const items = await getDefaultTeamPlanItems(plan);
-
-      // Create a Stripe subscription for the user
-      const stripeSubscription = await stripe.subscriptions.create({
-        customer: stripeCustomerId,
-        items,
-        ...getSubscriptionData({
-          trial: true,
-          accountId: teamAccount.id,
-          subscriberId: auth.user.id,
-        }),
-      });
-
-      await createArgosSubscriptionFromStripe({
-        stripeSubscription,
-        account: teamAccount,
+      await createStripeTrialSubscription({
+        teamAccount,
         subscriberId: auth.user.id,
+        stripeCustomerId,
+        days: TRIAL_DAYS,
       });
 
       return {
@@ -1100,9 +1214,10 @@ export const resolvers: IResolvers = {
       }
 
       const [teamAccount, plan] = await Promise.all([
-        getAdminAccount({
+        getAccountWithPermission({
           id: args.teamAccountId,
-          user: auth.user,
+          auth,
+          permission: "billing",
         }),
         getStripeProPlanOrThrow(),
       ]);
@@ -1135,22 +1250,11 @@ export const resolvers: IResolvers = {
         return { team: teamAccount, redirectUrl: session.url };
       }
 
-      const items = await getDefaultTeamPlanItems(plan);
-
-      const stripeSubscription = await stripe.subscriptions.create({
-        customer: stripeCustomerId,
-        items,
-        ...getSubscriptionData({
-          trial: true,
-          accountId: teamAccount.id,
-          subscriberId: auth.user.id,
-        }),
-      });
-
-      await createArgosSubscriptionFromStripe({
-        stripeSubscription,
-        account: teamAccount,
+      await createStripeTrialSubscription({
+        teamAccount,
         subscriberId: auth.user.id,
+        stripeCustomerId,
+        days: TRIAL_DAYS,
       });
 
       await notifyDiscord({
@@ -1203,7 +1307,7 @@ export const resolvers: IResolvers = {
         const account = await loadAccountById(args.input.teamAccountId);
         return await removeTeamMember({
           account,
-          user: ctx.auth.user,
+          auth: ctx.auth,
           userAccountId: args.input.userAccountId,
         });
       } catch (error) {
@@ -1221,7 +1325,6 @@ export const resolvers: IResolvers = {
         .findOne({ inviteSecret: encryptDeterministic(args.secret) });
 
       invariant(team, "Invalid invite secret");
-      invariant(team.account, "Team account not loaded");
 
       const teamUser = await TeamUser.query().findOne({
         teamId: team.id,
@@ -1267,9 +1370,7 @@ export const resolvers: IResolvers = {
       }
 
       const { team } = teamInvite;
-      invariant(team, "Team relation not loaded");
       const teamAccount = team.account;
-      invariant(teamAccount, "Account relation not loaded");
       const email = sanitizeEmail(teamInvite.email);
 
       const { auth } = ctx;
@@ -1295,17 +1396,17 @@ export const resolvers: IResolvers = {
         });
 
         invariant(ctx.req && ctx.res, "Login is only available over HTTP");
-        await startSession(ctx.req, ctx.res, user.id);
+        // The invite link was mailed to this address, so holding it proves the
+        // email the same way a login code does.
+        await startSession(ctx.req, ctx.res, {
+          userId: user.id,
+          method: "email",
+        });
         return { team: teamAccount };
       }
 
-      // If the user is logged in:
-      // - Add the user to the team
-      // - Give the email to the user, verified: the invite proves they own it
-      // - Delete the invite
       await transaction(async (trx) => {
         await Promise.all([
-          // Add the user to the team.
           TeamUser.query(trx)
             .insert({
               userId: auth.user.id,
@@ -1314,8 +1415,6 @@ export const resolvers: IResolvers = {
             })
             .onConflict()
             .ignore(),
-          claimVerifiedEmail({ trx, email, userId: auth.user.id }),
-          // Delete the invite.
           teamInvite.$query(trx).delete(),
         ]);
       });
@@ -1387,7 +1486,14 @@ export const resolvers: IResolvers = {
         await Promise.all(mutations);
       });
 
-      return teamAccount;
+      return {
+        team: teamAccount,
+        redirectPath: getTeamEntryPath({
+          user: auth.user,
+          teamSlug: teamAccount.slug,
+          offerAutoJoin: false,
+        }),
+      };
     },
     setTeamMemberLevel: async (_root, args, ctx) => {
       if (!ctx.auth) {
@@ -1397,7 +1503,7 @@ export const resolvers: IResolvers = {
         const account = await loadAccountById(args.input.teamAccountId);
         return await setTeamMemberLevel({
           account,
-          user: ctx.auth.user,
+          auth: ctx.auth,
           userAccountId: args.input.userAccountId,
           level: args.input.level,
         });
@@ -1406,7 +1512,7 @@ export const resolvers: IResolvers = {
       }
     },
     deleteTeam: async (_root, args, ctx) => {
-      await deleteAccount({ id: args.input.accountId, user: ctx.auth?.user });
+      await deleteAccount({ id: args.input.accountId, auth: ctx.auth });
       return true;
     },
     enableGitHubSSOOnTeam: async (_root, args, ctx) => {
@@ -1426,9 +1532,8 @@ export const resolvers: IResolvers = {
           ),
           getAdminAccount({
             id: args.input.teamAccountId,
-            user: ctx.auth.user,
-            withGraphFetched: "githubLightInstallation",
-          }),
+            auth: ctx.auth,
+          }).then((account) => account.$fetchGraph("githubLightInstallation")),
         ]);
 
       if (!hasAccessToInstallation) {
@@ -1454,7 +1559,6 @@ export const resolvers: IResolvers = {
       invariant("type" in ghOrg, "GitHub enterprise not supported");
 
       const githubAccount = await getOrCreateGithubAccount(ghOrg);
-      invariant(githubAccount, "GitHub account not found");
 
       const octokit = await getInstallationOctokit(installation, appOctokit);
       invariant(octokit, "Invalid installation");
@@ -1522,7 +1626,7 @@ export const resolvers: IResolvers = {
 
       const teamAccount = await getAdminAccount({
         id: args.input.teamAccountId,
-        user: ctx.auth.user,
+        auth: ctx.auth,
       });
 
       invariant(teamAccount.teamId, "Account teamId is undefined");
@@ -1550,7 +1654,7 @@ export const resolvers: IResolvers = {
 
       const teamAccount = await getAdminAccount({
         id: args.input.teamAccountId,
-        user: ctx.auth.user,
+        auth: ctx.auth,
       });
 
       const { teamId } = teamAccount;
@@ -1601,7 +1705,7 @@ export const resolvers: IResolvers = {
 
       const teamAccount = await getAdminAccount({
         id: args.input.teamAccountId,
-        user: ctx.auth.user,
+        auth: ctx.auth,
       });
 
       invariant(teamAccount.teamId, "Account teamId is undefined");
@@ -1623,15 +1727,8 @@ export const resolvers: IResolvers = {
         samlPurchased: false,
       });
 
-      // Without access to SAML, members can no longer login with it,
-      // so we stop enforcing it to avoid locking them out.
       if (!plan?.samlIncluded) {
-        await TeamSamlConfig.query()
-          .where({ accountId: teamAccount.id })
-          .patch({
-            enforced: false,
-            enforcedAt: null,
-          });
+        await clearEnforcedSaml(teamAccount.teamId);
       }
 
       return teamAccount;
@@ -1643,7 +1740,7 @@ export const resolvers: IResolvers = {
 
       const teamAccount = await getAdminAccount({
         id: args.input.teamAccountId,
-        user: ctx.auth.user,
+        auth: ctx.auth,
       });
 
       const { teamId } = teamAccount;
@@ -1690,7 +1787,7 @@ export const resolvers: IResolvers = {
 
       const teamAccount = await getAdminAccount({
         id: args.input.teamAccountId,
-        user: ctx.auth.user,
+        auth: ctx.auth,
       });
 
       const { teamId } = teamAccount;
@@ -1719,7 +1816,7 @@ export const resolvers: IResolvers = {
         const account = await loadAccountById(args.input.teamAccountId);
         return await setTeamDefaultUserLevel({
           account,
-          user: ctx.auth.user,
+          auth: ctx.auth,
           level: args.input.level,
         });
       } catch (error) {
@@ -1732,7 +1829,7 @@ export const resolvers: IResolvers = {
       }
       try {
         const account = await loadAccountById(args.input.teamAccountId);
-        await resetTeamInviteLink({ account, user: ctx.auth.user });
+        await resetTeamInviteLink({ account, auth: ctx.auth });
         return account;
       } catch (error) {
         throw toGraphQLError(error);
@@ -1749,7 +1846,7 @@ export const resolvers: IResolvers = {
         const account = await loadAccountById(args.input.teamAccountId);
         return await inviteTeamMembers({
           account,
-          user: auth.user,
+          auth,
           actorAccount: auth.account,
           members: args.input.members,
           requestLocation: ctx.requestLocation,
@@ -1780,7 +1877,7 @@ export const resolvers: IResolvers = {
         // rules.
         await addTeamDomain({
           account,
-          user: ctx.auth.user,
+          auth: ctx.auth,
           domain: args.input.domain,
         });
         return account;
@@ -1810,7 +1907,7 @@ export const resolvers: IResolvers = {
       try {
         await removeTeamDomain({
           account: teamAccount,
-          user: ctx.auth.user,
+          auth: ctx.auth,
           domain: teamDomain.domain,
         });
       } catch (error) {
@@ -1819,6 +1916,33 @@ export const resolvers: IResolvers = {
 
       return teamAccount;
     },
+    setTeamAvatar: async (_root, args, ctx) => {
+      if (!ctx.auth) {
+        throw unauthenticated();
+      }
+      const teamAccount = await getAdminAccount({
+        id: args.input.teamAccountId,
+        auth: ctx.auth,
+      });
+      invariant(teamAccount.teamId, "Account teamId is undefined");
+      try {
+        return await setAccountAvatarFromUpload({
+          account: teamAccount,
+          userId: ctx.auth.user.id,
+          uploadKey: args.input.uploadKey,
+        });
+      } catch (error) {
+        throw toGraphQLError(error);
+      }
+    },
+    removeTeamAvatar: async (_root, args, ctx) => {
+      const teamAccount = await getAdminAccount({
+        id: args.input.teamAccountId,
+        auth: ctx.auth,
+      });
+      invariant(teamAccount.teamId, "Account teamId is undefined");
+      return removeAccountAvatar(teamAccount);
+    },
     configureTeamSaml: async (_root, args, ctx) => {
       if (!ctx.auth) {
         throw unauthenticated();
@@ -1826,7 +1950,7 @@ export const resolvers: IResolvers = {
 
       const teamAccount = await getAdminAccount({
         id: args.input.teamAccountId,
-        user: ctx.auth.user,
+        auth: ctx.auth,
       });
 
       if (!(await checkHasAccessToSAML(teamAccount))) {
@@ -1839,12 +1963,6 @@ export const resolvers: IResolvers = {
         accountId: teamAccount.id,
       });
 
-      const enforcedAt =
-        args.input.enforced === undefined
-          ? undefined
-          : args.input.enforced
-            ? (existing?.enforcedAt ?? new Date().toISOString())
-            : null;
       const signingCertificate = args.input.signingCertificate;
       const hasSigningCertificateInput = signingCertificate != null;
 
@@ -1856,8 +1974,6 @@ export const resolvers: IResolvers = {
           ? new Date().toISOString()
           : undefined,
         enabled: args.input.enabled ?? undefined,
-        enforced: args.input.enforced ?? undefined,
-        enforcedAt,
       });
 
       if (signingCertificate != null) {
@@ -1891,16 +2007,60 @@ export const resolvers: IResolvers = {
 
       const teamAccount = await getAdminAccount({
         id: args.teamAccountId,
-        user: ctx.auth.user,
+        auth: ctx.auth,
       });
 
-      await TeamSamlConfig.query()
-        .where({
-          accountId: teamAccount.id,
-        })
-        .delete();
+      const { teamId } = teamAccount;
+      invariant(teamId, "not a team account");
+      await transaction(async (trx) => {
+        await TeamSamlConfig.query(trx)
+          .where({ accountId: teamAccount.id })
+          .delete();
+        await clearEnforcedSaml(teamId, trx);
+      });
 
       return teamAccount.$query();
+    },
+    setTeamEnforcedAuthMethod: async (_root, args, ctx) => {
+      if (!ctx.auth) {
+        throw unauthenticated();
+      }
+
+      const teamAccount = await getAdminAccount({
+        id: args.input.teamAccountId,
+        auth: ctx.auth,
+      }).then((account) => account.$fetchGraph("team"));
+      const { team } = teamAccount;
+      invariant(team, "not a team account");
+      const { authMethod } = args.input;
+
+      if (authMethod) {
+        const messages = AUTH_METHOD_REFUSAL_MESSAGES[authMethod];
+        if (!(await checkTeamAuthMethodAvailable(team, authMethod))) {
+          throw forbidden(messages.missingSetUp);
+        }
+        // Requiring a sign-in the admin does not meet would lock them out of
+        // the team on their next request.
+        if (getAuthMethodForTeam(ctx.auth, team.id) !== authMethod) {
+          throw forbidden(messages.notSignedIn);
+        }
+        if (
+          !(await checkAccountBelongsToTeam({
+            teamId: team.id,
+            userId: ctx.auth.user.id,
+            authMethod,
+          }))
+        ) {
+          throw forbidden(messages.foreignAccount ?? messages.notSignedIn);
+        }
+      }
+
+      await Team.query()
+        .findById(team.id)
+        .patch({ enforcedAuthMethod: authMethod ?? null });
+      ctx.loaders.Team.clear(team.id);
+
+      return teamAccount;
     },
     importTeamSamlMetadata: async (_root, args, ctx) => {
       if (!ctx.auth) {
@@ -1909,7 +2069,7 @@ export const resolvers: IResolvers = {
 
       const teamAccount = await getAdminAccount({
         id: args.input.teamAccountId,
-        user: ctx.auth.user,
+        auth: ctx.auth,
       });
 
       if (!(await checkHasAccessToSAML(teamAccount))) {
@@ -1959,7 +2119,7 @@ export const resolvers: IResolvers = {
       try {
         await cancelTeamInvite({
           account: teamAccount,
-          user: ctx.auth.user,
+          auth: ctx.auth,
           inviteId: args.teamInviteId,
         });
       } catch (error) {
@@ -1968,5 +2128,51 @@ export const resolvers: IResolvers = {
 
       return teamAccount;
     },
+  },
+};
+
+/**
+ * Stop requiring SAML from the team's members, when it does: once SAML is gone
+ * they could not satisfy it.
+ */
+async function clearEnforcedSaml(teamId: string, trx?: TransactionOrKnex) {
+  await Team.query(trx)
+    .findById(teamId)
+    .where("enforcedAuthMethod", "saml")
+    .patch({ enforcedAuthMethod: null });
+}
+
+const GRAPHQL_TEAM_AUTH_METHODS: Record<TeamAuthMethod, ITeamAuthMethod> = {
+  google: ITeamAuthMethod.Google,
+  github: ITeamAuthMethod.Github,
+  saml: ITeamAuthMethod.Saml,
+};
+
+/** Why `setTeamEnforcedAuthMethod` refuses a method. */
+const AUTH_METHOD_REFUSAL_MESSAGES: Record<
+  TeamAuthMethod,
+  { missingSetUp: string; notSignedIn: string; foreignAccount?: string }
+> = {
+  google: {
+    missingSetUp: "This team has no domain. Add one before requiring Google.",
+    notSignedIn:
+      "You are not signed in with Google. Sign in with Google, then try again.",
+    foreignAccount:
+      "Your Google account is not a Google Workspace account on one of the team's domains. Sign in with one, then try again.",
+  },
+  github: {
+    missingSetUp:
+      "This team has no GitHub organization linked. Set up GitHub SSO before requiring GitHub.",
+    notSignedIn:
+      "You are not signed in with GitHub. Sign in with GitHub, then try again.",
+    foreignAccount:
+      "Your GitHub account is not in the team's GitHub organization. Sign in with a GitHub account that is, then try again.",
+  },
+  saml: {
+    missingSetUp:
+      "SAML SSO is off for this team. Enable it before requiring it.",
+    notSignedIn:
+      "You are not signed in with SAML SSO. Sign in with SAML SSO, then try again.",
+    // None: a SAML login belongs to the team whose IdP answered.
   },
 };

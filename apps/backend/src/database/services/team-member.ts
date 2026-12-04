@@ -12,16 +12,17 @@
  */
 import type { TeamUserLevelSchema } from "@argos/schemas/team-user-level";
 import { invariant } from "@argos/util/invariant";
-import type { QueryBuilder, TransactionOrKnex } from "objection";
+import type { TransactionOrKnex } from "objection";
 import type { z } from "zod";
 
+import type { AuthViewer } from "@/auth/payload";
 import { boom } from "@/util/error";
 
 import { Account } from "../models/Account";
 import { GithubAccountMember } from "../models/GithubAccountMember";
 import { Team } from "../models/Team";
+import { TeamScimUser } from "../models/TeamScimUser";
 import { TeamUser } from "../models/TeamUser";
-import type { User } from "../models/User";
 import { transaction } from "../transaction";
 import { isValidPgBigInt } from "../util/biginteger";
 
@@ -41,13 +42,13 @@ export type TeamDefaultUserLevel = Team["defaultUserLevel"];
  */
 export async function assertTeamAdmin(args: {
   account: Account;
-  user: User;
+  auth: AuthViewer;
 }): Promise<string> {
-  const { account, user } = args;
+  const { account, auth } = args;
   if (account.type !== "team" || !account.teamId) {
     throw boom(400, "This account is not a team.");
   }
-  const permissions = await account.$getPermissions(user);
+  const permissions = await account.$getPermissions(auth);
   if (!permissions.includes("admin")) {
     throw boom(403, "You are not an administrator of this team.");
   }
@@ -99,7 +100,7 @@ export type TeamMemberFilters = {
 export function queryTeamMembers(args: {
   team: Team;
   filters?: TeamMemberFilters;
-}): QueryBuilder<TeamUser, TeamUser[]> {
+}) {
   const { team, filters = {} } = args;
   const { search, levels, sso, orderBy = "date" } = filters;
 
@@ -188,7 +189,7 @@ async function getTeamUserByAccountId(args: {
  */
 export async function setTeamMemberLevel(args: {
   account: Account;
-  user: User;
+  auth: AuthViewer;
   userAccountId: string;
   level: TeamUserLevel;
 }): Promise<TeamUser> {
@@ -210,7 +211,7 @@ export async function setTeamMemberLevel(args: {
  */
 export async function removeTeamMember(args: {
   account: Account;
-  user: User;
+  auth: AuthViewer;
   userAccountId: string;
 }): Promise<{ teamMemberId: string }> {
   const teamId = await assertTeamAdmin(args);
@@ -257,10 +258,20 @@ export async function deleteTeamMembership(args: {
       throw boom(403, "Can't remove the last user of a team.");
     }
 
-    const deleted = await TeamUser.query(trx).findById(teamUserId).delete();
-    if (deleted === 0) {
+    const [deleted] = await TeamUser.query(trx)
+      .where("id", teamUserId)
+      .delete()
+      .returning("userId");
+    if (!deleted) {
       throw boom(404, "This user is not a member of the team.");
     }
+
+    // The account stays the person's own: the team's IdP loses the right its
+    // SCIM had to sign in to an account it created for them, even if they
+    // come back.
+    await TeamScimUser.query(trx)
+      .where({ teamId, userId: deleted.userId })
+      .patch({ userCreated: false });
 
     // The last one left is the only one, so it must be the owner.
     if (members.length === 2) {
@@ -313,7 +324,7 @@ export async function changeTeamMembershipLevel(args: {
  */
 export async function setTeamDefaultUserLevel(args: {
   account: Account;
-  user: User;
+  auth: AuthViewer;
   level: TeamDefaultUserLevel;
 }): Promise<Account> {
   const teamId = await assertTeamAdmin(args);
@@ -327,7 +338,7 @@ export async function setTeamDefaultUserLevel(args: {
  */
 export async function resetTeamInviteLink(args: {
   account: Account;
-  user: User;
+  auth: AuthViewer;
 }): Promise<string> {
   const teamId = await assertTeamAdmin(args);
   const team = await Team.query().findById(teamId);

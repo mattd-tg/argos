@@ -72,7 +72,7 @@ export const listAccountInvites: CreateAPIHandler = ({ get }) => {
       slug: req.ctx.params.accountSlug,
     });
 
-    const teamId = await assertTeamAdmin({ account, user: auth.user });
+    const teamId = await assertTeamAdmin({ account, auth });
 
     const invites = await queryTeamInvites({ teamId, search }).range(
       (page - 1) * perPage,
@@ -93,6 +93,7 @@ export const createAccountInvitesOperation = {
     "Invite people to a team by email. Each invited address receives an email with a link to join. Re-inviting an address that already has a pending invite refreshes it. Requires administrator access to the team.",
   tags: ["Members"],
   security: patOrOAuthAuth(["account:admin"]),
+  "x-mcp": { destructive: true },
   requestParams: { path: AccountPathSchema },
   requestBody: {
     required: true,
@@ -136,7 +137,7 @@ export const createAccountInvites: CreateAPIHandler = ({ post }) => {
     // Shared with the GraphQL API — same admin check, same invite email.
     const invites = await inviteTeamMembers({
       account,
-      user: auth.user,
+      auth,
       actorAccount: auth.account,
       members: req.ctx.body.members,
       requestLocation: extractLocationFromRequest(req),
@@ -179,7 +180,7 @@ export const cancelAccountInvite: CreateAPIHandler = ({ delete: del }) => {
 
     await cancelTeamInvite({
       account,
-      user: auth.user,
+      auth,
       inviteId: req.ctx.params.inviteId,
     });
 
@@ -194,6 +195,7 @@ export const resetAccountInviteLinkOperation = {
     "Rotate the team's shared invite link, invalidating the previous one. Anyone holding the old link can no longer use it to join. Requires administrator access to the team.",
   tags: ["Members"],
   security: patOrOAuthAuth(["account:admin"]),
+  "x-mcp": { destructive: true },
   requestParams: { path: AccountPathSchema },
   responses: {
     "200": {
@@ -228,7 +230,7 @@ export const resetAccountInviteLink: CreateAPIHandler = ({ post }) => {
 
     const inviteLink = await resetTeamInviteLink({
       account,
-      user: auth.user,
+      auth,
     });
     invariant(inviteLink, "invite link not generated");
 

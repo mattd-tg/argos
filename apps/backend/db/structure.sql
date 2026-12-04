@@ -2,10 +2,10 @@
 -- PostgreSQL database dump
 --
 
-\restrict gmcxLGd4cggGHCd118Wz0JetcpfyTzwJupqLJkVmerBM1NOZhWAI7QncHvekQf1
+\restrict LOtr6PGooqiqYsEpOSwl64HrmuLOeDvEq4qByFyExzvey9ZRAR68anmx3iwuImy
 
--- Dumped from database version 18.6
--- Dumped by pg_dump version 18.6
+-- Dumped from database version 18.4
+-- Dumped by pg_dump version 18.4 (Homebrew)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -57,7 +57,8 @@ CREATE TYPE public.build_notifications_type AS ENUM (
     'diff-detected',
     'no-diff-detected',
     'progress',
-    'queued'
+    'queued',
+    'aborted'
 );
 
 
@@ -129,6 +130,11 @@ CREATE TABLE public.accounts (
     "originInstallationId" bigint,
     "lastOverageAlertThreshold" integer,
     "lastMonthlyReportAt" timestamp with time zone,
+    "lastPlanLimitAlertLevel" text,
+    "lastPlanLimitAlertAt" timestamp with time zone,
+    "avatarKey" text,
+    "inactivityWarnedAt" timestamp with time zone,
+    CONSTRAINT "accounts_lastPlanLimitAlertLevel_check" CHECK (("lastPlanLimitAlertLevel" = ANY (ARRAY['warning'::text, 'rejected'::text]))),
     CONSTRAINT accounts_only_one_owner CHECK ((num_nonnulls("userId", "teamId") = 1))
 );
 
@@ -567,6 +573,10 @@ CREATE TABLE public.builds (
     "mergeQueue" boolean DEFAULT false NOT NULL,
     subset boolean DEFAULT false NOT NULL,
     "originPullRequestId" bigint,
+    "authSource" text,
+    "abortReason" text,
+    CONSTRAINT "builds_abortReason_check" CHECK (("abortReason" = ANY (ARRAY['no-plan'::text, 'out-of-capacity'::text, 'spend-limit'::text]))),
+    CONSTRAINT "builds_authSource_check" CHECK (("authSource" = ANY (ARRAY['project-token'::text, 'github-actions-oidc'::text, 'github-actions-tokenless'::text]))),
     CONSTRAINT "builds_baseBranchResolvedFrom_check" CHECK (("baseBranchResolvedFrom" = ANY (ARRAY['user'::text, 'pull-request'::text, 'project'::text]))),
     CONSTRAINT builds_conclusion_check CHECK ((conclusion = ANY (ARRAY['no-changes'::text, 'changes-detected'::text]))),
     CONSTRAINT builds_mode_check CHECK ((mode = ANY (ARRAY['ci'::text, 'monitoring'::text]))),
@@ -595,6 +605,49 @@ ALTER SEQUENCE public.builds_id_seq OWNER TO postgres;
 --
 
 ALTER SEQUENCE public.builds_id_seq OWNED BY public.builds.id;
+
+
+--
+-- Name: closed_accounts; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.closed_accounts (
+    id bigint NOT NULL,
+    "createdAt" timestamp with time zone NOT NULL,
+    "updatedAt" timestamp with time zone NOT NULL,
+    "accountId" bigint NOT NULL,
+    "userId" bigint,
+    "ownerIds" jsonb,
+    reason text NOT NULL,
+    name character varying(255),
+    emails jsonb NOT NULL,
+    logins jsonb,
+    CONSTRAINT closed_accounts_reason_check CHECK ((reason = ANY (ARRAY['requested'::text, 'inactive'::text]))),
+    CONSTRAINT closed_accounts_user_or_team CHECK ((num_nonnulls("userId", "ownerIds") = 1))
+);
+
+
+ALTER TABLE public.closed_accounts OWNER TO postgres;
+
+--
+-- Name: closed_accounts_id_seq; Type: SEQUENCE; Schema: public; Owner: postgres
+--
+
+CREATE SEQUENCE public.closed_accounts_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+ALTER SEQUENCE public.closed_accounts_id_seq OWNER TO postgres;
+
+--
+-- Name: closed_accounts_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: postgres
+--
+
+ALTER SEQUENCE public.closed_accounts_id_seq OWNED BY public.closed_accounts.id;
 
 
 --
@@ -739,6 +792,48 @@ ALTER SEQUENCE public.comments_id_seq OWNED BY public.comments.id;
 
 
 --
+-- Name: commits; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.commits (
+    id bigint NOT NULL,
+    "createdAt" timestamp with time zone NOT NULL,
+    "updatedAt" timestamp with time zone NOT NULL,
+    "projectId" bigint NOT NULL,
+    sha character varying(64) NOT NULL,
+    title character varying(255),
+    "authorName" character varying(255),
+    source text NOT NULL,
+    "jobStatus" public.job_status NOT NULL,
+    "authorEmail" character varying(255),
+    CONSTRAINT commits_source_check CHECK ((source = ANY (ARRAY['cli'::text, 'github'::text, 'gitlab'::text])))
+);
+
+
+ALTER TABLE public.commits OWNER TO postgres;
+
+--
+-- Name: commits_id_seq; Type: SEQUENCE; Schema: public; Owner: postgres
+--
+
+CREATE SEQUENCE public.commits_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+ALTER SEQUENCE public.commits_id_seq OWNER TO postgres;
+
+--
+-- Name: commits_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: postgres
+--
+
+ALTER SEQUENCE public.commits_id_seq OWNED BY public.commits.id;
+
+
+--
 -- Name: deployment_aliases; Type: TABLE; Schema: public; Owner: postgres
 --
 
@@ -826,10 +921,15 @@ CREATE TABLE public.deployments (
     environment text NOT NULL,
     branch character varying(255) NOT NULL,
     "commitSha" character varying(255) NOT NULL,
-    slug character varying(255) NOT NULL,
+    slug character varying(255),
     "githubPullRequestId" bigint,
     "prHeadCommit" character varying(255),
+    "authSource" text,
+    "githubDeploymentId" bigint,
+    "externalUrl" text,
+    CONSTRAINT "deployments_authSource_check" CHECK (("authSource" = ANY (ARRAY['project-token'::text, 'github-actions-oidc'::text, 'github-actions-tokenless'::text]))),
     CONSTRAINT deployments_environment_check CHECK ((environment = ANY (ARRAY['preview'::text, 'production'::text]))),
+    CONSTRAINT "deployments_slug_externalUrl_check" CHECK (((slug IS NULL) <> ("externalUrl" IS NULL))),
     CONSTRAINT deployments_status_check CHECK ((status = ANY (ARRAY['pending'::text, 'ready'::text, 'error'::text])))
 );
 
@@ -1322,7 +1422,8 @@ CREATE TABLE public.google_users (
     name character varying(255),
     "primaryEmail" character varying(255),
     emails jsonb,
-    "lastLoggedAt" timestamp with time zone
+    "lastLoggedAt" timestamp with time zone,
+    "hostedDomain" character varying(255)
 );
 
 
@@ -1839,7 +1940,9 @@ CREATE TABLE public.oauth_grant_accounts (
     "createdAt" timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     "updatedAt" timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     "oauthGrantId" bigint NOT NULL,
-    "accountId" bigint NOT NULL
+    "accountId" bigint NOT NULL,
+    "authMethod" text,
+    CONSTRAINT "oauth_grant_accounts_authMethod_check" CHECK (("authMethod" = ANY (ARRAY['email'::text, 'google'::text, 'github'::text, 'gitlab'::text, 'saml'::text, 'passkey'::text, 'twingate'::text])))
 );
 
 
@@ -2179,6 +2282,121 @@ ALTER SEQUENCE public.project_domains_id_seq OWNED BY public.project_domains.id;
 
 
 --
+-- Name: project_events; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.project_events (
+    id bigint NOT NULL,
+    "createdAt" timestamp with time zone NOT NULL,
+    "updatedAt" timestamp with time zone NOT NULL,
+    "projectId" bigint NOT NULL,
+    name character varying(255) NOT NULL,
+    data json NOT NULL
+);
+
+
+ALTER TABLE public.project_events OWNER TO postgres;
+
+--
+-- Name: project_events_id_seq; Type: SEQUENCE; Schema: public; Owner: postgres
+--
+
+CREATE SEQUENCE public.project_events_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+ALTER SEQUENCE public.project_events_id_seq OWNER TO postgres;
+
+--
+-- Name: project_events_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: postgres
+--
+
+ALTER SEQUENCE public.project_events_id_seq OWNED BY public.project_events.id;
+
+
+--
+-- Name: project_token_projects; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.project_token_projects (
+    id bigint NOT NULL,
+    "createdAt" timestamp with time zone NOT NULL,
+    "updatedAt" timestamp with time zone NOT NULL,
+    "projectTokenId" bigint NOT NULL,
+    "projectId" bigint NOT NULL
+);
+
+
+ALTER TABLE public.project_token_projects OWNER TO postgres;
+
+--
+-- Name: project_token_projects_id_seq; Type: SEQUENCE; Schema: public; Owner: postgres
+--
+
+CREATE SEQUENCE public.project_token_projects_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+ALTER SEQUENCE public.project_token_projects_id_seq OWNER TO postgres;
+
+--
+-- Name: project_token_projects_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: postgres
+--
+
+ALTER SEQUENCE public.project_token_projects_id_seq OWNED BY public.project_token_projects.id;
+
+
+--
+-- Name: project_tokens; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.project_tokens (
+    id bigint NOT NULL,
+    "createdAt" timestamp with time zone NOT NULL,
+    "updatedAt" timestamp with time zone NOT NULL,
+    "accountId" bigint NOT NULL,
+    name character varying(255) NOT NULL,
+    token character varying(64) NOT NULL,
+    permissions jsonb NOT NULL,
+    "expireAt" timestamp with time zone,
+    "lastUsedAt" timestamp with time zone,
+    "createdById" bigint,
+    "expiryWarnedAt" timestamp with time zone
+);
+
+
+ALTER TABLE public.project_tokens OWNER TO postgres;
+
+--
+-- Name: project_tokens_id_seq; Type: SEQUENCE; Schema: public; Owner: postgres
+--
+
+CREATE SEQUENCE public.project_tokens_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+ALTER SEQUENCE public.project_tokens_id_seq OWNER TO postgres;
+
+--
+-- Name: project_tokens_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: postgres
+--
+
+ALTER SEQUENCE public.project_tokens_id_seq OWNED BY public.project_tokens.id;
+
+
+--
 -- Name: project_users; Type: TABLE; Schema: public; Owner: postgres
 --
 
@@ -2225,7 +2443,6 @@ CREATE TABLE public.projects (
     "createdAt" timestamp with time zone NOT NULL,
     "updatedAt" timestamp with time zone NOT NULL,
     name character varying(255) NOT NULL,
-    token text NOT NULL,
     private boolean,
     "defaultBaseBranch" character varying(255),
     "accountId" bigint NOT NULL,
@@ -2247,6 +2464,8 @@ CREATE TABLE public.projects (
     "deletedAt" timestamp with time zone,
     "awaitingReviewStatus" text DEFAULT 'failure'::text NOT NULL,
     "autoApprovalEnabled" boolean DEFAULT true NOT NULL,
+    "githubDeploymentEnabled" boolean DEFAULT true NOT NULL,
+    "diffConfig" jsonb,
     CONSTRAINT "projects_awaitingReviewStatus_check" CHECK (("awaitingReviewStatus" = ANY (ARRAY['failure'::text, 'pending'::text]))),
     CONSTRAINT "projects_defaultUserLevel_check" CHECK (("defaultUserLevel" = ANY (ARRAY['admin'::text, 'reviewer'::text, 'viewer'::text]))),
     CONSTRAINT "projects_deploymentAuth_check" CHECK (("deploymentAuth" = ANY (ARRAY['public'::text, 'domain-private'::text, 'private'::text]))),
@@ -2294,6 +2513,10 @@ CREATE TABLE public.screenshot_buckets (
     mode text DEFAULT 'ci'::text NOT NULL,
     valid boolean NOT NULL,
     "storybookScreenshotCount" integer,
+    "completedAt" timestamp with time zone,
+    "uploadedScreenshotCount" integer DEFAULT 0 NOT NULL,
+    "uploadedStorybookScreenshotCount" integer DEFAULT 0 NOT NULL,
+    "lastUploadAt" timestamp with time zone,
     CONSTRAINT chk_complete_true_screenshotcount_not_null CHECK (((complete = false) OR ("screenshotCount" IS NOT NULL))),
     CONSTRAINT chk_complete_true_storybookscreenshotcount_not_null CHECK (((complete = false) OR ("storybookScreenshotCount" IS NOT NULL))),
     CONSTRAINT screenshot_buckets_mode_check CHECK ((mode = ANY (ARRAY['ci'::text, 'monitoring'::text])))
@@ -2377,7 +2600,9 @@ CREATE TABLE public.screenshot_diffs (
     "testId" bigint,
     "group" character varying(255),
     ignored boolean DEFAULT false NOT NULL,
-    fingerprint character varying(80)
+    fingerprint character varying(80),
+    "layoutShift" jsonb,
+    "diffConfig" jsonb
 );
 
 
@@ -2423,7 +2648,8 @@ CREATE TABLE public.screenshots (
     threshold real,
     "baseName" character varying(1024),
     "parentName" character varying(255),
-    "baseNames" jsonb
+    "baseNames" jsonb,
+    "diffConfig" jsonb
 );
 
 
@@ -2623,7 +2849,10 @@ CREATE TABLE public.stripe_invoices (
     number character varying(255),
     "hostedInvoiceUrl" text,
     "invoicePdfUrl" text,
-    "refundedAmount" integer DEFAULT 0 NOT NULL
+    "refundedAmount" integer DEFAULT 0 NOT NULL,
+    lines jsonb,
+    "finalizedAt" timestamp with time zone,
+    "eurRate" double precision
 );
 
 
@@ -2755,11 +2984,53 @@ CREATE TABLE public.team_invites (
     email character varying(255) NOT NULL,
     "userLevel" text NOT NULL,
     "invitedById" bigint NOT NULL,
-    CONSTRAINT "team_invites_userLevel_check" CHECK (("userLevel" = ANY (ARRAY['owner'::text, 'member'::text, 'contributor'::text])))
+    CONSTRAINT "team_invites_userLevel_check" CHECK (("userLevel" = ANY (ARRAY['owner'::text, 'billing'::text, 'member'::text, 'contributor'::text])))
 );
 
 
 ALTER TABLE public.team_invites OWNER TO postgres;
+
+--
+-- Name: team_outreach; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.team_outreach (
+    id bigint NOT NULL,
+    "createdAt" timestamp with time zone NOT NULL,
+    "updatedAt" timestamp with time zone NOT NULL,
+    "teamId" bigint NOT NULL,
+    "userId" bigint,
+    "subscriptionId" bigint,
+    type text NOT NULL,
+    note text,
+    CONSTRAINT team_outreach_cancellation_subscription CHECK (((type <> 'cancellation'::text) OR ("subscriptionId" IS NOT NULL))),
+    CONSTRAINT team_outreach_enterprise_subscription CHECK (((type <> ALL (ARRAY['enterprise_offer'::text, 'enterprise_renewal'::text])) OR ("subscriptionId" IS NOT NULL))),
+    CONSTRAINT team_outreach_type_check CHECK ((type = ANY (ARRAY['trial'::text, 'cancellation'::text, 'enterprise_offer'::text, 'enterprise_renewal'::text])))
+);
+
+
+ALTER TABLE public.team_outreach OWNER TO postgres;
+
+--
+-- Name: team_outreach_id_seq; Type: SEQUENCE; Schema: public; Owner: postgres
+--
+
+CREATE SEQUENCE public.team_outreach_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+ALTER SEQUENCE public.team_outreach_id_seq OWNER TO postgres;
+
+--
+-- Name: team_outreach_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: postgres
+--
+
+ALTER SEQUENCE public.team_outreach_id_seq OWNED BY public.team_outreach.id;
+
 
 --
 -- Name: team_saml_configs; Type: TABLE; Schema: public; Owner: postgres
@@ -2774,10 +3045,7 @@ CREATE TABLE public.team_saml_configs (
     "ssoUrl" character varying(255) NOT NULL,
     "signingCertificate" text NOT NULL,
     enabled boolean DEFAULT false NOT NULL,
-    enforced boolean DEFAULT false NOT NULL,
-    "enforcedAt" timestamp with time zone,
-    "expirationCheckAt" timestamp with time zone,
-    CONSTRAINT team_saml_configs_enforced_requires_enforcedat CHECK (((enforced AND ("enforcedAt" IS NOT NULL)) OR ((NOT enforced) AND ("enforcedAt" IS NULL))))
+    "expirationCheckAt" timestamp with time zone
 );
 
 
@@ -2860,7 +3128,7 @@ CREATE TABLE public.team_scim_users (
     active boolean DEFAULT true NOT NULL,
     role text,
     "userCreated" boolean DEFAULT false NOT NULL,
-    CONSTRAINT team_scim_users_role_check CHECK ((role = ANY (ARRAY['owner'::text, 'member'::text, 'contributor'::text])))
+    CONSTRAINT team_scim_users_role_check CHECK ((role = ANY (ARRAY['owner'::text, 'billing'::text, 'member'::text, 'contributor'::text])))
 );
 
 
@@ -2900,10 +3168,8 @@ CREATE TABLE public.team_users (
     "userLevel" text NOT NULL,
     "ssoSubject" character varying(255),
     "ssoVerifiedAt" timestamp with time zone,
-    "lastAuthMethod" text,
     "monthlyReportOptedOutAt" timestamp with time zone,
-    CONSTRAINT "team_users_lastAuthMethod_check" CHECK (("lastAuthMethod" = ANY (ARRAY['email'::text, 'google'::text, 'github'::text, 'gitlab'::text, 'saml'::text, 'passkey'::text, 'twingate'::text]))),
-    CONSTRAINT "team_users_userLevel_check" CHECK (("userLevel" = ANY (ARRAY['owner'::text, 'member'::text, 'contributor'::text])))
+    CONSTRAINT "team_users_userLevel_check" CHECK (("userLevel" = ANY (ARRAY['owner'::text, 'billing'::text, 'member'::text, 'contributor'::text])))
 );
 
 
@@ -2943,7 +3209,9 @@ CREATE TABLE public.teams (
     "defaultUserLevel" text NOT NULL,
     "samlPurchased" boolean DEFAULT false NOT NULL,
     "staticIpEnabled" boolean DEFAULT false NOT NULL,
-    CONSTRAINT "teams_defaultUserLevel_check" CHECK (("defaultUserLevel" = ANY (ARRAY['member'::text, 'contributor'::text])))
+    "enforcedAuthMethod" text,
+    CONSTRAINT "teams_defaultUserLevel_check" CHECK (("defaultUserLevel" = ANY (ARRAY['member'::text, 'contributor'::text]))),
+    CONSTRAINT "teams_enforcedAuthMethod_check" CHECK (("enforcedAuthMethod" = ANY (ARRAY['google'::text, 'github'::text, 'saml'::text])))
 );
 
 
@@ -3096,7 +3364,9 @@ CREATE TABLE public.user_access_token_scopes (
     "createdAt" timestamp with time zone NOT NULL,
     "updatedAt" timestamp with time zone NOT NULL,
     "userAccessTokenId" bigint NOT NULL,
-    "accountId" bigint NOT NULL
+    "accountId" bigint NOT NULL,
+    "authMethod" text,
+    CONSTRAINT "user_access_token_scopes_authMethod_check" CHECK (("authMethod" = ANY (ARRAY['email'::text, 'google'::text, 'github'::text, 'gitlab'::text, 'saml'::text, 'passkey'::text, 'twingate'::text])))
 );
 
 
@@ -3276,7 +3546,11 @@ CREATE TABLE public.user_sessions (
     "deviceLabel" character varying(255),
     city character varying(255),
     region character varying(255),
-    country character varying(255)
+    country character varying(255),
+    "authMethod" text,
+    "samlTeamId" bigint,
+    CONSTRAINT "user_sessions_authMethod_check" CHECK (("authMethod" = ANY (ARRAY['email'::text, 'google'::text, 'github'::text, 'gitlab'::text, 'saml'::text, 'passkey'::text, 'twingate'::text]))),
+    CONSTRAINT "user_sessions_samlTeamId_check" CHECK ((("samlTeamId" IS NULL) OR ("authMethod" = 'saml'::text)))
 );
 
 
@@ -3346,6 +3620,126 @@ ALTER SEQUENCE public.users_id_seq OWNER TO postgres;
 --
 
 ALTER SEQUENCE public.users_id_seq OWNED BY public.users.id;
+
+
+--
+-- Name: webhook_deliveries; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.webhook_deliveries (
+    id bigint NOT NULL,
+    "createdAt" timestamp with time zone NOT NULL,
+    "updatedAt" timestamp with time zone NOT NULL,
+    "webhookId" bigint NOT NULL,
+    "eventId" bigint NOT NULL,
+    "jobStatus" public.job_status NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    conclusion text,
+    "attemptedAt" timestamp with time zone,
+    "responseStatus" integer,
+    "durationMs" integer,
+    "responseBody" text,
+    "failureReason" text,
+    CONSTRAINT webhook_deliveries_conclusion_check CHECK ((conclusion = ANY (ARRAY['success'::text, 'failed'::text])))
+);
+
+
+ALTER TABLE public.webhook_deliveries OWNER TO postgres;
+
+--
+-- Name: webhook_deliveries_id_seq; Type: SEQUENCE; Schema: public; Owner: postgres
+--
+
+CREATE SEQUENCE public.webhook_deliveries_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+ALTER SEQUENCE public.webhook_deliveries_id_seq OWNER TO postgres;
+
+--
+-- Name: webhook_deliveries_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: postgres
+--
+
+ALTER SEQUENCE public.webhook_deliveries_id_seq OWNED BY public.webhook_deliveries.id;
+
+
+--
+-- Name: webhook_projects; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.webhook_projects (
+    id bigint NOT NULL,
+    "createdAt" timestamp with time zone NOT NULL,
+    "updatedAt" timestamp with time zone NOT NULL,
+    "webhookId" bigint NOT NULL,
+    "projectId" bigint NOT NULL
+);
+
+
+ALTER TABLE public.webhook_projects OWNER TO postgres;
+
+--
+-- Name: webhook_projects_id_seq; Type: SEQUENCE; Schema: public; Owner: postgres
+--
+
+CREATE SEQUENCE public.webhook_projects_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+ALTER SEQUENCE public.webhook_projects_id_seq OWNER TO postgres;
+
+--
+-- Name: webhook_projects_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: postgres
+--
+
+ALTER SEQUENCE public.webhook_projects_id_seq OWNED BY public.webhook_projects.id;
+
+
+--
+-- Name: webhooks; Type: TABLE; Schema: public; Owner: postgres
+--
+
+CREATE TABLE public.webhooks (
+    id bigint NOT NULL,
+    "createdAt" timestamp with time zone NOT NULL,
+    "updatedAt" timestamp with time zone NOT NULL,
+    "accountId" bigint NOT NULL,
+    url text NOT NULL,
+    secret text NOT NULL,
+    events jsonb NOT NULL,
+    "allProjects" boolean NOT NULL
+);
+
+
+ALTER TABLE public.webhooks OWNER TO postgres;
+
+--
+-- Name: webhooks_id_seq; Type: SEQUENCE; Schema: public; Owner: postgres
+--
+
+CREATE SEQUENCE public.webhooks_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+ALTER SEQUENCE public.webhooks_id_seq OWNER TO postgres;
+
+--
+-- Name: webhooks_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: postgres
+--
+
+ALTER SEQUENCE public.webhooks_id_seq OWNED BY public.webhooks.id;
 
 
 --
@@ -3419,6 +3813,13 @@ ALTER TABLE ONLY public.builds ALTER COLUMN id SET DEFAULT nextval('public.build
 
 
 --
+-- Name: closed_accounts id; Type: DEFAULT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.closed_accounts ALTER COLUMN id SET DEFAULT nextval('public.closed_accounts_id_seq'::regclass);
+
+
+--
 -- Name: comment_mentions id; Type: DEFAULT; Schema: public; Owner: postgres
 --
 
@@ -3430,6 +3831,13 @@ ALTER TABLE ONLY public.comment_mentions ALTER COLUMN id SET DEFAULT nextval('pu
 --
 
 ALTER TABLE ONLY public.comments ALTER COLUMN id SET DEFAULT nextval('public.comments_id_seq'::regclass);
+
+
+--
+-- Name: commits id; Type: DEFAULT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.commits ALTER COLUMN id SET DEFAULT nextval('public.commits_id_seq'::regclass);
 
 
 --
@@ -3671,6 +4079,27 @@ ALTER TABLE ONLY public.project_domains ALTER COLUMN id SET DEFAULT nextval('pub
 
 
 --
+-- Name: project_events id; Type: DEFAULT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_events ALTER COLUMN id SET DEFAULT nextval('public.project_events_id_seq'::regclass);
+
+
+--
+-- Name: project_token_projects id; Type: DEFAULT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_token_projects ALTER COLUMN id SET DEFAULT nextval('public.project_token_projects_id_seq'::regclass);
+
+
+--
+-- Name: project_tokens id; Type: DEFAULT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_tokens ALTER COLUMN id SET DEFAULT nextval('public.project_tokens_id_seq'::regclass);
+
+
+--
 -- Name: project_users id; Type: DEFAULT; Schema: public; Owner: postgres
 --
 
@@ -3752,6 +4181,13 @@ ALTER TABLE ONLY public.subscriptions ALTER COLUMN id SET DEFAULT nextval('publi
 --
 
 ALTER TABLE ONLY public.team_domains ALTER COLUMN id SET DEFAULT nextval('public.team_domains_id_seq'::regclass);
+
+
+--
+-- Name: team_outreach id; Type: DEFAULT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.team_outreach ALTER COLUMN id SET DEFAULT nextval('public.team_outreach_id_seq'::regclass);
 
 
 --
@@ -3843,6 +4279,27 @@ ALTER TABLE ONLY public.user_sessions ALTER COLUMN id SET DEFAULT nextval('publi
 --
 
 ALTER TABLE ONLY public.users ALTER COLUMN id SET DEFAULT nextval('public.users_id_seq'::regclass);
+
+
+--
+-- Name: webhook_deliveries id; Type: DEFAULT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhook_deliveries ALTER COLUMN id SET DEFAULT nextval('public.webhook_deliveries_id_seq'::regclass);
+
+
+--
+-- Name: webhook_projects id; Type: DEFAULT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhook_projects ALTER COLUMN id SET DEFAULT nextval('public.webhook_projects_id_seq'::regclass);
+
+
+--
+-- Name: webhooks id; Type: DEFAULT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhooks ALTER COLUMN id SET DEFAULT nextval('public.webhooks_id_seq'::regclass);
 
 
 --
@@ -3982,6 +4439,14 @@ ALTER TABLE ONLY public.builds
 
 
 --
+-- Name: closed_accounts closed_accounts_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.closed_accounts
+    ADD CONSTRAINT closed_accounts_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: comment_mentions comment_mentions_commentid_mentionedbuildid_unique; Type: CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -4043,6 +4508,22 @@ ALTER TABLE ONLY public.comment_reactions
 
 ALTER TABLE ONLY public.comments
     ADD CONSTRAINT comments_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: commits commits_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.commits
+    ADD CONSTRAINT commits_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: commits commits_projectid_sha_unique; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.commits
+    ADD CONSTRAINT commits_projectid_sha_unique UNIQUE ("projectId", sha);
 
 
 --
@@ -4542,6 +5023,46 @@ ALTER TABLE ONLY public.project_domains
 
 
 --
+-- Name: project_events project_events_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_events
+    ADD CONSTRAINT project_events_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: project_token_projects project_token_projects_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_token_projects
+    ADD CONSTRAINT project_token_projects_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: project_token_projects project_token_projects_projecttokenid_projectid_unique; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_token_projects
+    ADD CONSTRAINT project_token_projects_projecttokenid_projectid_unique UNIQUE ("projectTokenId", "projectId");
+
+
+--
+-- Name: project_tokens project_tokens_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_tokens
+    ADD CONSTRAINT project_tokens_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: project_tokens project_tokens_token_unique; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_tokens
+    ADD CONSTRAINT project_tokens_token_unique UNIQUE (token);
+
+
+--
 -- Name: project_users project_users_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -4715,6 +5236,14 @@ ALTER TABLE ONLY public.team_invites
 
 ALTER TABLE ONLY public.team_invites
     ADD CONSTRAINT team_invites_secret_unique UNIQUE (secret);
+
+
+--
+-- Name: team_outreach team_outreach_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.team_outreach
+    ADD CONSTRAINT team_outreach_pkey PRIMARY KEY (id);
 
 
 --
@@ -4950,6 +5479,38 @@ ALTER TABLE ONLY public.users
 
 
 --
+-- Name: webhook_deliveries webhook_deliveries_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhook_deliveries
+    ADD CONSTRAINT webhook_deliveries_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: webhook_projects webhook_projects_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhook_projects
+    ADD CONSTRAINT webhook_projects_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: webhook_projects webhook_projects_webhookid_projectid_unique; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhook_projects
+    ADD CONSTRAINT webhook_projects_webhookid_projectid_unique UNIQUE ("webhookId", "projectId");
+
+
+--
+-- Name: webhooks webhooks_pkey; Type: CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhooks
+    ADD CONSTRAINT webhooks_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: accounts_forcedplanid_index; Type: INDEX; Schema: public; Owner: postgres
 --
 
@@ -5006,6 +5567,13 @@ CREATE INDEX automation_action_runs_automationrunid_index ON public.automation_a
 
 
 --
+-- Name: automation_action_runs_pending_createdat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX automation_action_runs_pending_createdat_index ON public.automation_action_runs USING btree ("createdAt") WHERE (("jobStatus")::text = 'pending'::text);
+
+
+--
 -- Name: automation_runs_automationruleid_index; Type: INDEX; Schema: public; Owner: postgres
 --
 
@@ -5024,6 +5592,13 @@ CREATE INDEX build_notification_subscriptions_userid_index ON public.build_notif
 --
 
 CREATE INDEX build_notifications_buildid_index ON public.build_notifications USING btree ("buildId");
+
+
+--
+-- Name: build_notifications_pending_createdat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX build_notifications_pending_createdat_index ON public.build_notifications USING btree ("createdAt") WHERE ("jobStatus" = 'pending'::public.job_status);
 
 
 --
@@ -5090,6 +5665,13 @@ CREATE INDEX builds_externalid_index ON public.builds USING btree ("externalId")
 
 
 --
+-- Name: builds_githubpullrequestid_idx; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX builds_githubpullrequestid_idx ON public.builds USING btree ("githubPullRequestId") WHERE ("githubPullRequestId" IS NOT NULL);
+
+
+--
 -- Name: builds_jobstatus_index; Type: INDEX; Schema: public; Owner: postgres
 --
 
@@ -5101,6 +5683,20 @@ CREATE INDEX builds_jobstatus_index ON public.builds USING btree ("jobStatus");
 --
 
 CREATE INDEX builds_number_index ON public.builds USING btree (number);
+
+
+--
+-- Name: builds_originpullrequestid_idx; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX builds_originpullrequestid_idx ON public.builds USING btree ("originPullRequestId") WHERE ("originPullRequestId" IS NOT NULL);
+
+
+--
+-- Name: builds_pending_finalizedat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX builds_pending_finalizedat_index ON public.builds USING btree ("finalizedAt") WHERE ("jobStatus" = 'pending'::public.job_status);
 
 
 --
@@ -5174,6 +5770,13 @@ CREATE INDEX builds_runid_index ON public.builds USING btree ("runId");
 
 
 --
+-- Name: closed_accounts_createdat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX closed_accounts_createdat_index ON public.closed_accounts USING btree ("createdAt");
+
+
+--
 -- Name: comment_mentions_mentioneduserid_createdat_index; Type: INDEX; Schema: public; Owner: postgres
 --
 
@@ -5223,6 +5826,13 @@ CREATE INDEX comments_testid_createdat_index ON public.comments USING btree ("te
 
 
 --
+-- Name: commits_pending_createdat_idx; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX commits_pending_createdat_idx ON public.commits USING btree ("createdAt") WHERE ("jobStatus" = 'pending'::public.job_status);
+
+
+--
 -- Name: deployment_aliases_deploymentid_type_index; Type: INDEX; Schema: public; Owner: postgres
 --
 
@@ -5234,6 +5844,13 @@ CREATE INDEX deployment_aliases_deploymentid_type_index ON public.deployment_ali
 --
 
 CREATE INDEX deployment_notifications_deploymentid_index ON public.deployment_notifications USING btree ("deploymentId");
+
+
+--
+-- Name: deployment_notifications_pending_createdat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX deployment_notifications_pending_createdat_index ON public.deployment_notifications USING btree ("createdAt") WHERE ("jobStatus" = 'pending'::public.job_status);
 
 
 --
@@ -5272,10 +5889,24 @@ CREATE INDEX github_accounts_type_index ON public.github_accounts USING btree (t
 
 
 --
+-- Name: github_pull_requests_githubrepositoryid_baseref_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX github_pull_requests_githubrepositoryid_baseref_index ON public.github_pull_requests USING btree ("githubRepositoryId", "baseRef") WHERE (state = 'open'::text);
+
+
+--
 -- Name: github_pull_requests_githubrepositoryid_headref_index; Type: INDEX; Schema: public; Owner: postgres
 --
 
 CREATE INDEX github_pull_requests_githubrepositoryid_headref_index ON public.github_pull_requests USING btree ("githubRepositoryId", "headRef");
+
+
+--
+-- Name: github_pull_requests_pending_createdat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX github_pull_requests_pending_createdat_index ON public.github_pull_requests USING btree ("createdAt") WHERE (("jobStatus")::text = 'pending'::text);
 
 
 --
@@ -5318,6 +5949,13 @@ CREATE INDEX github_synchronizations_githubinstallationid_index ON public.github
 --
 
 CREATE INDEX github_synchronizations_jobstatus_index ON public.github_synchronizations USING btree ("jobStatus");
+
+
+--
+-- Name: github_synchronizations_pending_createdat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX github_synchronizations_pending_createdat_index ON public.github_synchronizations USING btree ("createdAt") WHERE ("jobStatus" = 'pending'::public.job_status);
 
 
 --
@@ -5423,6 +6061,13 @@ CREATE INDEX notification_workflow_recipients_workflowid_index ON public.notific
 
 
 --
+-- Name: notification_workflows_pending_createdat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX notification_workflows_pending_createdat_index ON public.notification_workflows USING btree ("createdAt") WHERE ("jobStatus" = 'pending'::public.job_status);
+
+
+--
 -- Name: oauth_access_tokens_oauthgrantid_index; Type: INDEX; Schema: public; Owner: postgres
 --
 
@@ -5458,10 +6103,24 @@ CREATE INDEX oauth_refresh_tokens_oauthgrantid_index ON public.oauth_refresh_tok
 
 
 --
+-- Name: origin_pull_requests_originrepositoryid_baseref_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX origin_pull_requests_originrepositoryid_baseref_index ON public.origin_pull_requests USING btree ("originRepositoryId", "baseRef") WHERE (state = 'open'::text);
+
+
+--
 -- Name: origin_pull_requests_originrepositoryid_headref_index; Type: INDEX; Schema: public; Owner: postgres
 --
 
 CREATE INDEX origin_pull_requests_originrepositoryid_headref_index ON public.origin_pull_requests USING btree ("originRepositoryId", "headRef");
+
+
+--
+-- Name: origin_pull_requests_pending_createdat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX origin_pull_requests_pending_createdat_index ON public.origin_pull_requests USING btree ("createdAt") WHERE (("jobStatus")::text = 'pending'::text);
 
 
 --
@@ -5490,6 +6149,34 @@ CREATE INDEX project_domains_pending_index ON public.project_domains USING btree
 --
 
 CREATE INDEX project_domains_projectid_index ON public.project_domains USING btree ("projectId");
+
+
+--
+-- Name: project_events_createdat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX project_events_createdat_index ON public.project_events USING btree ("createdAt");
+
+
+--
+-- Name: project_events_projectid_id_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX project_events_projectid_id_index ON public.project_events USING btree ("projectId", id);
+
+
+--
+-- Name: project_token_projects_projectid_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX project_token_projects_projectid_index ON public.project_token_projects USING btree ("projectId");
+
+
+--
+-- Name: project_tokens_accountid_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX project_tokens_accountid_index ON public.project_tokens USING btree ("accountId");
 
 
 --
@@ -5542,13 +6229,6 @@ CREATE INDEX projects_originrepositoryid_index ON public.projects USING btree ("
 
 
 --
--- Name: projects_token_index; Type: INDEX; Schema: public; Owner: postgres
---
-
-CREATE INDEX projects_token_index ON public.projects USING btree (token);
-
-
---
 -- Name: screenshot_buckets_commit_index; Type: INDEX; Schema: public; Owner: postgres
 --
 
@@ -5574,6 +6254,13 @@ CREATE INDEX screenshot_buckets_createdat ON public.screenshot_buckets USING btr
 --
 
 CREATE INDEX screenshot_buckets_name_index ON public.screenshot_buckets USING btree (name);
+
+
+--
+-- Name: screenshot_buckets_projectid_billedat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX screenshot_buckets_projectid_billedat_index ON public.screenshot_buckets USING btree ("projectId", COALESCE("completedAt", "createdAt")) INCLUDE ("screenshotCount", "storybookScreenshotCount", "completedAt", "createdAt");
 
 
 --
@@ -5609,6 +6296,13 @@ CREATE INDEX screenshot_buckets_projectid_createdat_index ON public.screenshot_b
 --
 
 CREATE INDEX screenshot_buckets_projectid_index ON public.screenshot_buckets USING btree ("projectId");
+
+
+--
+-- Name: screenshot_buckets_projectid_open_uploads_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX screenshot_buckets_projectid_open_uploads_index ON public.screenshot_buckets USING btree ("projectId", "lastUploadAt") INCLUDE ("uploadedScreenshotCount", "uploadedStorybookScreenshotCount") WHERE ((complete = false) AND ("lastUploadAt" IS NOT NULL));
 
 
 --
@@ -5787,6 +6481,34 @@ CREATE INDEX team_domains_domain_index ON public.team_domains USING btree (domai
 
 
 --
+-- Name: team_outreach_cancellation_unique; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE UNIQUE INDEX team_outreach_cancellation_unique ON public.team_outreach USING btree ("subscriptionId") WHERE (type = 'cancellation'::text);
+
+
+--
+-- Name: team_outreach_enterprise_offer_unique; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE UNIQUE INDEX team_outreach_enterprise_offer_unique ON public.team_outreach USING btree ("subscriptionId") WHERE (type = 'enterprise_offer'::text);
+
+
+--
+-- Name: team_outreach_teamid_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX team_outreach_teamid_index ON public.team_outreach USING btree ("teamId");
+
+
+--
+-- Name: team_outreach_trial_unique; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE UNIQUE INDEX team_outreach_trial_unique ON public.team_outreach USING btree ("teamId") WHERE (type = 'trial'::text);
+
+
+--
 -- Name: team_scim_users_teamid_lower_username_unique; Type: INDEX; Schema: public; Owner: postgres
 --
 
@@ -5882,6 +6604,41 @@ CREATE INDEX user_sessions_active_user ON public.user_sessions USING btree ("use
 --
 
 CREATE INDEX users_googleuserid_fk_index ON public.users USING btree ("googleUserId");
+
+
+--
+-- Name: webhook_deliveries_eventid_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX webhook_deliveries_eventid_index ON public.webhook_deliveries USING btree ("eventId");
+
+
+--
+-- Name: webhook_deliveries_pending_createdat_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX webhook_deliveries_pending_createdat_index ON public.webhook_deliveries USING btree ("createdAt") WHERE ("jobStatus" = 'pending'::public.job_status);
+
+
+--
+-- Name: webhook_deliveries_webhookid_id_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX webhook_deliveries_webhookid_id_index ON public.webhook_deliveries USING btree ("webhookId", id);
+
+
+--
+-- Name: webhook_projects_projectid_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX webhook_projects_projectid_index ON public.webhook_projects USING btree ("projectId");
+
+
+--
+-- Name: webhooks_accountid_index; Type: INDEX; Schema: public; Owner: postgres
+--
+
+CREATE INDEX webhooks_accountid_index ON public.webhooks USING btree ("accountId");
 
 
 --
@@ -6277,6 +7034,14 @@ ALTER TABLE ONLY public.comments
 
 
 --
+-- Name: commits commits_projectid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.commits
+    ADD CONSTRAINT commits_projectid_foreign FOREIGN KEY ("projectId") REFERENCES public.projects(id) ON DELETE CASCADE;
+
+
+--
 -- Name: deployment_aliases deployment_aliases_deploymentid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -6597,6 +7362,46 @@ ALTER TABLE ONLY public.project_domains
 
 
 --
+-- Name: project_events project_events_projectid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_events
+    ADD CONSTRAINT project_events_projectid_foreign FOREIGN KEY ("projectId") REFERENCES public.projects(id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_token_projects project_token_projects_projectid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_token_projects
+    ADD CONSTRAINT project_token_projects_projectid_foreign FOREIGN KEY ("projectId") REFERENCES public.projects(id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_token_projects project_token_projects_projecttokenid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_token_projects
+    ADD CONSTRAINT project_token_projects_projecttokenid_foreign FOREIGN KEY ("projectTokenId") REFERENCES public.project_tokens(id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_tokens project_tokens_accountid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_tokens
+    ADD CONSTRAINT project_tokens_accountid_foreign FOREIGN KEY ("accountId") REFERENCES public.accounts(id) ON DELETE CASCADE;
+
+
+--
+-- Name: project_tokens project_tokens_createdbyid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.project_tokens
+    ADD CONSTRAINT project_tokens_createdbyid_foreign FOREIGN KEY ("createdById") REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
 -- Name: project_users project_users_projectid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -6821,6 +7626,30 @@ ALTER TABLE ONLY public.team_invites
 
 
 --
+-- Name: team_outreach team_outreach_subscriptionid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.team_outreach
+    ADD CONSTRAINT team_outreach_subscriptionid_foreign FOREIGN KEY ("subscriptionId") REFERENCES public.subscriptions(id) ON DELETE CASCADE;
+
+
+--
+-- Name: team_outreach team_outreach_teamid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.team_outreach
+    ADD CONSTRAINT team_outreach_teamid_foreign FOREIGN KEY ("teamId") REFERENCES public.teams(id) ON DELETE CASCADE;
+
+
+--
+-- Name: team_outreach team_outreach_userid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.team_outreach
+    ADD CONSTRAINT team_outreach_userid_foreign FOREIGN KEY ("userId") REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
 -- Name: team_saml_configs team_saml_configs_accountid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -6973,6 +7802,14 @@ ALTER TABLE ONLY public.user_passkeys
 
 
 --
+-- Name: user_sessions user_sessions_samlteamid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.user_sessions
+    ADD CONSTRAINT user_sessions_samlteamid_foreign FOREIGN KEY ("samlTeamId") REFERENCES public.teams(id) ON DELETE SET NULL;
+
+
+--
 -- Name: user_sessions user_sessions_userid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
 --
 
@@ -6997,10 +7834,50 @@ ALTER TABLE ONLY public.users
 
 
 --
+-- Name: webhook_deliveries webhook_deliveries_eventid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhook_deliveries
+    ADD CONSTRAINT webhook_deliveries_eventid_foreign FOREIGN KEY ("eventId") REFERENCES public.project_events(id) ON DELETE CASCADE;
+
+
+--
+-- Name: webhook_deliveries webhook_deliveries_webhookid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhook_deliveries
+    ADD CONSTRAINT webhook_deliveries_webhookid_foreign FOREIGN KEY ("webhookId") REFERENCES public.webhooks(id) ON DELETE CASCADE;
+
+
+--
+-- Name: webhook_projects webhook_projects_projectid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhook_projects
+    ADD CONSTRAINT webhook_projects_projectid_foreign FOREIGN KEY ("projectId") REFERENCES public.projects(id) ON DELETE CASCADE;
+
+
+--
+-- Name: webhook_projects webhook_projects_webhookid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhook_projects
+    ADD CONSTRAINT webhook_projects_webhookid_foreign FOREIGN KEY ("webhookId") REFERENCES public.webhooks(id) ON DELETE CASCADE;
+
+
+--
+-- Name: webhooks webhooks_accountid_foreign; Type: FK CONSTRAINT; Schema: public; Owner: postgres
+--
+
+ALTER TABLE ONLY public.webhooks
+    ADD CONSTRAINT webhooks_accountid_foreign FOREIGN KEY ("accountId") REFERENCES public.accounts(id) ON DELETE CASCADE;
+
+
+--
 -- PostgreSQL database dump complete
 --
 
-\unrestrict gmcxLGd4cggGHCd118Wz0JetcpfyTzwJupqLJkVmerBM1NOZhWAI7QncHvekQf1
+\unrestrict LOtr6PGooqiqYsEpOSwl64HrmuLOeDvEq4qByFyExzvey9ZRAR68anmx3iwuImy
 
 -- Knex migrations
 
@@ -7275,5 +8152,37 @@ INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('2026110
 INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261104100038_prepare-secret-encryption.js', 1, NOW());
 INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261104101223_encrypt-existing-secrets.js', 1, NOW());
 INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261104194955_project-awaiting-review-status.js', 1, NOW());
-INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261105120000_project-auto-approval-enabled.js', 1, NOW());
 INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261105042222_twingate-gateway-identities.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261105093315_project-tokens.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261105105421_project-token-expiry-warning.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261105115241_drop-projects-token.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261105120000_project-auto-approval-enabled.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261110001822_plan-limit-alert.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261112120000_user-session-auth-method.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261112211844_token-saml-authorization.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261112212900_drop-team-user-last-auth-method.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261116120000_screenshot-diff-layout-shift.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261119120000_deployment-github-deployment.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261119193529_team-billing-role.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261119200000_pull-request-stack-indexes.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261121111516_team-enforced-auth-method.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261122103709_drop-legacy-saml-enforcement.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261122120000_webhooks.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261122184409_stalled-job-requeue-indexes.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261123124108_build-auth-source.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261124150116_link-marketplace-teams-to-github.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261125120000_deployment-external-url.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261126130816_add-account-avatar-key.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261127150000_team-outreach.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261127160000_team-outreach-enterprise.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261130120000_commits.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261201120000_commit-author-email.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261201125910_diff-config.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261202120000_stripe-invoices-lines.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261202150500_screenshot-buckets-completed-at.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261202150501_build-abort-reason.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261202150502_screenshot-buckets-open-uploads.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261202202922_commits-sha256.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261203230532_closed-accounts.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261203232004_account-inactivity-warning.js', 1, NOW());
+INSERT INTO public.knex_migrations(name, batch, migration_time) VALUES ('20261204120000_twingate-auth-method.js', 1, NOW());

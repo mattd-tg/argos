@@ -49,7 +49,6 @@ export async function handleGitHubEvents(
         case "purchased": {
           const [plan, account] = await Promise.all([
             getGithubPlan(payload),
-            // @ts-expect-error problem with Octokit types
             getOrCreateAccountFromEvent(payload),
           ]);
 
@@ -80,10 +79,22 @@ export async function handleGitHubEvents(
           return;
         }
         case "changed": {
+          // Argos records only the plan. A change that keeps it (billing cycle,
+          // seats) is skipped before the lookup, which reports an account it
+          // cannot find.
+          if (
+            payload.previous_marketplace_purchase?.plan.id ===
+            payload.marketplace_purchase.plan?.id
+          ) {
+            return;
+          }
           const account = await getAccount(payload);
           if (!account) {
             eventLogger.error(
-              { payload },
+              {
+                error: new Error("Cannot update purchase, account not found"),
+                payload,
+              },
               "Cannot update purchase, account not found",
             );
             return;
@@ -95,7 +106,10 @@ export async function handleGitHubEvents(
           const account = await getAccount(payload);
           if (!account) {
             eventLogger.error(
-              { payload },
+              {
+                error: new Error("Cannot cancel purchase, account not found"),
+                payload,
+              },
               "Cannot cancel purchase, account not found",
             );
             return;
@@ -228,7 +242,6 @@ export async function handleGitHubEvents(
           payload.action,
         )
       ) {
-        invariant(payload.pull_request);
         await pr
           .$clone()
           .$query()

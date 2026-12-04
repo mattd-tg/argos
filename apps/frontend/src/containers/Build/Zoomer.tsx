@@ -25,6 +25,7 @@ import { useObjectRef } from "@/ui/useObjectRef";
 import { useResizeObserver } from "@/ui/useResizeObserver";
 
 import { useBuildHotkey } from "./BuildHotkeys";
+import { useIsPhoneLayout } from "./PhoneLayout";
 import { useScaleContext } from "./ScaleContext";
 
 /** The content-box size of a {@link ZoomPane}, used to position overlays. */
@@ -73,6 +74,7 @@ class Zoomer {
       minScale: number;
       maxScale: number;
     },
+    options?: { doubleTapResets?: boolean },
   ) {
     this.listeners = [];
     this.zoom = zoom()
@@ -103,6 +105,24 @@ class Zoomer {
     this.selection = select(element);
 
     this.selection.call(this.zoom);
+
+    if (options?.doubleTapResets) {
+      // d3 runs this handler for a double tap as well as a double click. On a
+      // phone it gives the whole screenshot back when the view has moved, and
+      // zooms in as usual from there.
+      const zoomIn = this.selection.on("dblclick.zoom");
+      this.selection.on(
+        "dblclick.zoom",
+        (event: MouseEvent, datum: unknown) => {
+          const { scale, x, y } = this.getTransform();
+          if (scale !== 1 || x !== 0 || y !== 0) {
+            this.reset();
+            return;
+          }
+          zoomIn?.call(element, event, datum);
+        },
+      );
+    }
 
     this.selection.on(
       "wheel.zoom",
@@ -289,6 +309,13 @@ export function ZoomerSyncProvider(props: {
     (rect, options) => {
       const maxScale = options?.maxScale;
       refInstances.current.forEach((i) => {
+        // A pane that is mounted but not shown (the side a phone is not
+        // looking at) has no size to fit the area into: its scale would come
+        // out as zero and be synced to the pane on screen. It follows instead.
+        const node = i.selection.node();
+        if (!node || node.clientWidth === 0 || node.clientHeight === 0) {
+          return;
+        }
         const t = i.selection.transition(transition().duration(400));
 
         i.zoom.interpolate(interpolate).transform(t, function () {
@@ -444,6 +471,7 @@ export function ZoomPane(props: {
     ref,
   } = props;
   const paneRef = useObjectRef(ref);
+  const isPhone = useIsPhoneLayout();
   const { register, getInitialTransform } = useZoomerSyncContext();
   const [imgScale] = useScaleContext();
   const [transform, setTransform] = useState<Transform>(identityTransform);
@@ -477,7 +505,7 @@ export function ZoomPane(props: {
 
     // oxlint-disable-next-line react/react-compiler
     setScales(scales);
-    const zoomer = new Zoomer(pane, scales);
+    const zoomer = new Zoomer(pane, scales, { doubleTapResets: isPhone });
 
     zoomer.subscribe((event) => {
       setTransform((previous) => {
@@ -490,7 +518,7 @@ export function ZoomPane(props: {
     const initialTransform = getInitialTransform();
     zoomer.update(initialTransform);
     return register(zoomer);
-  }, [register, getInitialTransform, dimensions, imgScale, paneRef]);
+  }, [register, getInitialTransform, dimensions, imgScale, paneRef, isPhone]);
 
   return (
     <div
@@ -519,7 +547,9 @@ export function ZoomPane(props: {
           {overlay(paneSize)}
         </div>
       )}
-      {controls && (
+      {/* None on a phone: fitting the view is in the dock, pinching zooms,
+          and copying or downloading an image is desk work. */}
+      {controls && !isPhone && (
         <div className="opacity-0 transition group-focus-within/pane:opacity-100 group-hover/pane:opacity-100 group-has-[button[aria-expanded=true]]/pane:opacity-100">
           <div
             className={clsx(

@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import type { Request, RequestHandler, Response } from "express";
 
 import { completeLogin } from "@/auth/login";
+import { assertNativeLoginAllowed } from "@/auth/native-login";
 import type { AuthSessionPayload } from "@/auth/payload";
 import {
   clearSessionCookies,
@@ -252,6 +253,17 @@ export async function verifyGatewaySession(
  * the signed identity and entry-group membership; the diagnostic endpoint never
  * reads the database or cookies.
  */
+/**
+ * Sign-in starts served by the app router. The API's `/auth/:provider`
+ * completions guard themselves.
+ */
+function isNativeLoginPath(path: string): boolean {
+  return (
+    /^\/auth\/(google|github|gitlab)\/login\/?$/i.test(path) ||
+    /^\/auth\/saml(\/|$)/i.test(path)
+  );
+}
+
 export function createTwingateGatewayMiddleware(): RequestHandler {
   return async (request, response, next) => {
     if (!config.get("twingate.gateway.enabled")) {
@@ -260,6 +272,9 @@ export function createTwingateGatewayMiddleware(): RequestHandler {
     }
 
     try {
+      if (isNativeLoginPath(request.path)) {
+        assertNativeLoginAllowed();
+      }
       const identity = await verifyGatewayRequest(request);
       const { tenantHost, subject, email, groups } = identity;
 

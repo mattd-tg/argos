@@ -8,24 +8,30 @@ import {
 import { useSuspenseQuery } from "@apollo/client/react";
 import { invariant } from "@argos/util/invariant";
 import { Helmet } from "react-helmet";
-import { Route, Routes } from "react-router";
+import { Navigate, Route, Routes, useLocation, useParams } from "react-router";
 
 import { AccountChangeName } from "@/containers/Account/ChangeName";
 import { AccountChangeSlug } from "@/containers/Account/ChangeSlug";
 import { AccountCursorOrigin } from "@/containers/Account/CursorOrigin";
 import { AccountGitLab } from "@/containers/Account/GitLab";
 import { AccountInvoices } from "@/containers/Account/Invoices";
+import { AccountProjectTokens } from "@/containers/Account/ProjectTokens";
+import { AccountWebhooks } from "@/containers/Account/Webhooks";
 import { useAuth } from "@/containers/Auth";
 import { SettingsLayout, SettingsNav, SettingsPage } from "@/containers/Layout";
 import { useOriginEnabled } from "@/containers/Origin";
 import { PlanCancellationCard, PlanCard } from "@/containers/PlanCard";
 import { TeamAccessRole } from "@/containers/Team/AccessRole";
 import { TeamAddOns } from "@/containers/Team/AddOns";
+import { TeamChangeAvatar } from "@/containers/Team/ChangeAvatar";
 import { TeamDelete } from "@/containers/Team/Delete";
 import { TeamDiscord } from "@/containers/Team/Discord";
 import { TeamDomains } from "@/containers/Team/Domains";
+import { TeamEnforcedAuthMethod } from "@/containers/Team/EnforcedAuthMethod";
+import { TeamEnterpriseOffer } from "@/containers/Team/EnterpriseOffer";
 import { TeamGitHubLight } from "@/containers/Team/GitHubLight";
 import { TeamGitHubSSO } from "@/containers/Team/GitHubSSO";
+import { TeamMemberAccess } from "@/containers/Team/MemberAccess";
 import { TeamMembers } from "@/containers/Team/members/Members";
 import { TeamMonthlyReport } from "@/containers/Team/MonthlyReport";
 import { TeamMsTeams } from "@/containers/Team/MsTeams";
@@ -40,6 +46,7 @@ import { UserEmails } from "@/containers/User/Emails";
 import { UserNotificationPreferences } from "@/containers/User/NotificationPreferences";
 import { OAuthApps } from "@/containers/User/OAuthApps";
 import { UserAccessTokens } from "@/containers/User/UserAccessTokens";
+import { WebhookDeliveries } from "@/containers/Webhook/WebhookDeliveries";
 import { graphql } from "@/gql";
 import { AccountPermission, PlanInterval } from "@/gql/graphql";
 import { NotFound } from "@/pages/NotFound";
@@ -80,6 +87,7 @@ const AccountQuery = graphql(`
       ...TeamDiscord_Account
       ...TeamMembers_Team
       ...TeamDelete_Team
+      ...TeamChangeAvatar_Team
       ...AccountChangeName_Account
       ...AccountChangeSlug_Account
       ...PlanCard_Account
@@ -88,6 +96,7 @@ const AccountQuery = graphql(`
       ...AccountCursorOrigin_Account
       ...TeamGitHubSSO_Team
       ...TeamSAMLSSO_Team
+      ...TeamEnforcedAuthMethod_Team
       ...TeamSCIMProvisioning_Team
       ...TeamDomains_Team
       ...TeamAccessRole_Team
@@ -100,6 +109,8 @@ const AccountQuery = graphql(`
       ...UserEmail_Account
       ...UserNotificationPreferences_Account
       ...UserAccessTokens_Account
+      ...AccountProjectTokens_Account
+      ...AccountWebhooks_Account
       ...OAuthApps_Account
     }
   }
@@ -168,13 +179,14 @@ function PageContent() {
   }
 
   const hasAdminPermission = permissions.includes(AccountPermission.Admin);
+  const canManageBilling = permissions.includes(AccountPermission.Billing);
   const isTeam = account.__typename === "Team";
   // Without a Stripe customer there is no invoice to read, ever — a free
   // account, or a team GitHub Marketplace bills. A yearly plan is a negotiated
   // contract, invoiced by the sales side rather than read here; it is the same
   // line the add-ons draw between self-serve and contract.
   const showInvoices =
-    hasAdminPermission &&
+    canManageBilling &&
     Boolean(account.stripeCustomerId) &&
     account.plan?.interval !== PlanInterval.Year;
   const isUser = account.__typename === "User";
@@ -217,6 +229,7 @@ function PageContent() {
                 description="This is your team’s URL namespace on Argos. Within it, your team
           can inspect their projects or configure settings."
               />
+              <TeamChangeAvatar team={account} />
             </>
           )}
           {isUser && <UserEmails account={account} />}
@@ -230,15 +243,18 @@ function PageContent() {
       slug: "billing",
       element: (
         <>
-          {hasAdminPermission && <PlanCard account={account} />}
+          {isTeam && canManageBilling && (
+            <TeamEnterpriseOffer accountSlug={accountSlug} />
+          )}
+          {canManageBilling && <PlanCard account={account} />}
           {isTeam && hasAdminPermission && <TeamAddOns team={account} />}
           {isTeam && account.subscription ? (
             <TeamSpendManagement account={account} />
           ) : null}
-          {isTeam && hasAdminPermission ? (
+          {isTeam && canManageBilling ? (
             <TeamMonthlyReport team={account} />
           ) : null}
-          {isTeam && hasAdminPermission ? (
+          {isTeam && canManageBilling ? (
             <PlanCancellationCard account={account} />
           ) : null}
         </>
@@ -261,6 +277,9 @@ function PageContent() {
           {isTeam && hasAdminPermission && <TeamGitHubSSO team={account} />}
           {isTeam && hasAdminPermission && <TeamSAMLSSO team={account} />}
           {isTeam && hasAdminPermission && (
+            <TeamEnforcedAuthMethod team={account} />
+          )}
+          {isTeam && hasAdminPermission && (
             <TeamSCIMProvisioning team={account} />
           )}
         </>
@@ -276,8 +295,26 @@ function PageContent() {
     {
       name: "Tokens",
       slug: "tokens",
-      element: isUser && hasAdminPermission && (
-        <UserAccessTokens account={account} />
+      element: hasAdminPermission && (
+        <>
+          {isUser && <UserAccessTokens account={account} />}
+          <AccountProjectTokens account={account} />
+          {isTeam && <TeamMemberAccess accountSlug={accountSlug} />}
+        </>
+      ),
+    },
+    {
+      name: "Webhooks",
+      slug: "webhooks",
+      hasSubpages: true,
+      element: hasAdminPermission && (
+        <Routes>
+          <Route index element={<AccountWebhooks account={account} />} />
+          <Route
+            path=":webhookId"
+            element={<WebhookDeliveriesRoute accountSlug={accountSlug} />}
+          />
+        </Routes>
       ),
     },
     {
@@ -320,30 +357,60 @@ function PageContent() {
     checkIsNonEmptyElement(route.element),
   );
 
+  const [firstRoute] = matchedRoutes;
+  invariant(firstRoute, "A settings viewer has at least one section");
+  const firstSectionUrl = firstRoute.slug
+    ? `${settingsUrl}/${firstRoute.slug}`
+    : settingsUrl;
+
   return (
     <SettingsLayout>
       <SettingsNav
-        sections={matchedRoutes.map((route, index) => ({
+        sections={matchedRoutes.map((route) => ({
           name: route.name,
-          href: `${settingsUrl}${index > 0 && route.slug ? `/${route.slug}` : ""}`,
+          href: route.slug ? `${settingsUrl}/${route.slug}` : settingsUrl,
         }))}
       />
       <SettingsPage>
         <Routes>
-          {matchedRoutes.map((route, index) => {
-            return (
-              <Route
-                key={route.slug}
-                index={index === 0}
-                path={index === 0 ? "" : route.slug}
-                element={route.element}
-              />
-            );
-          })}
+          {firstRoute.slug ? (
+            <Route
+              index
+              element={<RedirectToSection url={firstSectionUrl} />}
+            />
+          ) : null}
+          {matchedRoutes.map((route) => (
+            <Route
+              key={route.slug}
+              index={!route.slug}
+              path={
+                route.slug
+                  ? route.hasSubpages
+                    ? `${route.slug}/*`
+                    : route.slug
+                  : undefined
+              }
+              element={route.element}
+            />
+          ))}
+          <Route
+            path="*"
+            element={<RedirectToSection url={firstSectionUrl} />}
+          />
         </Routes>
       </SettingsPage>
     </SettingsLayout>
   );
+}
+
+/**
+ * A settings URL with nothing to show this viewer opens the first section they
+ * have: `/settings` for a member, who has no General section, or a section they
+ * lack, which the account switcher reaches by keeping the path across teams.
+ */
+function RedirectToSection(props: { url: string }) {
+  const { search, hash } = useLocation();
+  return <Navigate to={{ pathname: props.url, search, hash }} replace />;
 }
 
 function checkIsNonEmptyElement(element: ReactNode): boolean {
@@ -359,4 +426,10 @@ function checkIsNonEmptyElement(element: ReactNode): boolean {
     );
   }
   return true;
+}
+
+function WebhookDeliveriesRoute(props: { accountSlug: string }) {
+  const { webhookId } = useParams();
+  invariant(webhookId, "webhookId route param required");
+  return <WebhookDeliveries webhookId={webhookId} {...props} />;
 }

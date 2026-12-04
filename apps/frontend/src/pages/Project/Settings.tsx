@@ -17,6 +17,7 @@ import { ProjectChangeName } from "@/containers/Project/ChangeName";
 import { ProjectContributors } from "@/containers/Project/Contributors";
 import { ProjectDelete } from "@/containers/Project/Delete";
 import { ProjectDeployments } from "@/containers/Project/Deployments/Deployments";
+import { ProjectDiffSensitivity } from "@/containers/Project/DiffSensitivity";
 import { ProjectGitHubActionsOIDC } from "@/containers/Project/GitHubActionsOIDC";
 import { ProjectGitRepository } from "@/containers/Project/GitRepository";
 import { ProjectIgnore } from "@/containers/Project/Ignore";
@@ -26,7 +27,7 @@ import { ProjectTokenlessAuth } from "@/containers/Project/TokenlessAuth";
 import { ProjectTransfer } from "@/containers/Project/Transfer";
 import { ProjectVisibility } from "@/containers/Project/Visibility";
 import { graphql } from "@/gql";
-import { ProjectPermission } from "@/gql/graphql";
+import { AccountPermission, ProjectPermission } from "@/gql/graphql";
 import { NotFound } from "@/pages/NotFound";
 import { Heading } from "@/ui/Heading";
 import {
@@ -47,6 +48,7 @@ const ProjectQuery = graphql(`
   query ProjectSettings_project($accountSlug: String!, $projectName: String!) {
     account(slug: $accountSlug) {
       id
+      permissions
       ... on Team {
         plan {
           id
@@ -65,6 +67,7 @@ const ProjectQuery = graphql(`
       ...ProjectStatusChecks_Project
       ...ProjectAwaitingReviewStatus_Project
       ...ProjectIgnore_Project
+      ...ProjectDiffSensitivity_Project
       ...ProjectVisibility_Project
       ...ProjectTransfer_Project
       ...ProjectDelete_Project
@@ -133,6 +136,9 @@ function PageContent() {
 
   const hasAdminPermission = permissions.includes(ProjectPermission.Admin);
   const hasReviewPermission = permissions.includes(ProjectPermission.Review);
+  const hasAccountAdminPermission = account.permissions.includes(
+    AccountPermission.Admin,
+  );
 
   const isTeam = account.__typename === "Team";
   const fineGrainedAccessControlIncluded = Boolean(
@@ -149,7 +155,7 @@ function PageContent() {
         <>
           {hasAdminPermission && <ProjectChangeName project={project} />}
           <ProjectBadge project={project} />
-          {hasAdminPermission && <ProjectTransfer project={project} />}
+          {hasAccountAdminPermission && <ProjectTransfer project={project} />}
           {hasAdminPermission && <ProjectDelete project={project} />}
         </>
       ),
@@ -192,6 +198,13 @@ function PageContent() {
       name: "Baseline builds",
       slug: "baseline-builds",
       element: hasAdminPermission && <ProjectBranches project={project} />,
+    },
+    {
+      name: "Diff sensitivity",
+      slug: "diff-sensitivity",
+      element: hasAdminPermission && (
+        <ProjectDiffSensitivity project={project} />
+      ),
     },
     {
       name: "Flaky detection",

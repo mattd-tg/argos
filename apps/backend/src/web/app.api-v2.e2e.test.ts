@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +11,11 @@ import { Build, BuildShard, Project } from "@/database/models";
 import { factory, setupDatabase } from "@/database/testing";
 import { quitAmqp } from "@/job-core";
 import { getS3Client } from "@/storage";
+import {
+  postFile,
+  uploadFileWithPostUrl,
+  uploadFileWithPutUrl,
+} from "@/storage/testing";
 import { setupRedis } from "@/util/redis/testing";
 
 import { createApp } from "./app";
@@ -33,44 +39,8 @@ function isSecureUpload(upload: UploadEntry): upload is SecureUploadEntry {
   return "postUrl" in upload;
 }
 
-/**
- * Upload a file using the presigned POST policy returned by createBuild.
- *
- * S3 enforces the size limit baked into the policy's `content-length-range`
- * condition; oversized uploads are rejected by S3 itself, not by Argos.
- */
-async function uploadFileWithPostUrl(
-  upload: SecureUploadEntry,
-  file: Buffer,
-  contentType: string,
-): Promise<void> {
-  const formData = new FormData();
-  for (const [name, value] of Object.entries(upload.fields)) {
-    formData.append(name, value);
-  }
-  // The `file` field must come last.
-  formData.append(
-    "file",
-    new Blob([new Uint8Array(file)], { type: contentType }),
-  );
-  const response = await fetch(upload.postUrl, {
-    method: "POST",
-    body: formData,
-  });
-  expect(response.status).toBe(204);
-}
-
-async function uploadFileWithPutUrl(
-  upload: LegacyUploadEntry,
-  file: Buffer,
-  contentType: string,
-): Promise<void> {
-  const response = await fetch(upload.putUrl, {
-    method: "PUT",
-    headers: { "Content-Type": contentType },
-    body: new Uint8Array(file),
-  });
-  expect(response.status).toBe(200);
+function getSha256(file: Buffer) {
+  return createHash("sha256").update(file).digest("hex");
 }
 
 async function uploadFile(
@@ -82,7 +52,7 @@ async function uploadFile(
     await uploadFileWithPostUrl(upload, file, contentType);
     return;
   }
-  await uploadFileWithPutUrl(upload, file, contentType);
+  await uploadFileWithPutUrl(upload.putUrl, file, contentType);
 }
 
 describe("api v2", () => {
@@ -123,7 +93,7 @@ describe("api v2", () => {
           })
           .expect((res) => {
             expect(res.body.error).toBe(
-              `Project not found in Argos. If the issue persists, verify your token. (token: "nop").`,
+              "Project not found in Argos. If the issue persists, verify your token.",
             );
           })
           .expect(401);
@@ -141,6 +111,9 @@ describe("api v2", () => {
         project = await factory.Project.create({
           name: "argos",
           accountId: account.id,
+        });
+        await factory.createProjectToken({
+          projects: [project],
           token: "awesome-token",
         });
       });
@@ -223,83 +196,72 @@ describe("api v2", () => {
           throw new Error("Expected two upload targets");
         }
         await uploadFileWithPutUrl(
-          firstUpload,
+          firstUpload.putUrl,
           Buffer.from("legacy upload"),
           "image/jpeg",
         );
         await uploadFileWithPutUrl(
-          secondUpload,
+          secondUpload.putUrl,
           Buffer.from("legacy upload"),
           "image/jpeg",
         );
       });
 
-      // S3 answers a POST upload with 204; S3 emulators answer 200.
-      it.skipIf(process.env["AWS_ENDPOINT_URL_S3"])(
-        "creates build and secure upload fields",
-        async () => {
-          const res = await request(app)
-            .post("/v2/builds")
-            .set("Host", "api.argos-ci.dev")
-            .set("Authorization", "Bearer awesome-token")
-            .send({
-              commit: "b6bf264029c03888b7fb7e6db7386f3b245b77b0",
-              screenshots: [
-                {
-                  key: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-                  contentType: "image/jpeg",
-                },
-                {
-                  key: "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589",
-                  contentType: "application/json",
-                },
-              ],
-              branch: "main",
-              name: "current",
-              prNumber: 12,
-              mode: null,
-            })
-            .expect(201);
+      it("creates build and secure upload fields", async () => {
+        const image = Buffer.from("secure upload");
+        const json = Buffer.from('{"ok":true}');
+        const res = await request(app)
+          .post("/v2/builds")
+          .set("Host", "api.argos-ci.dev")
+          .set("Authorization", "Bearer awesome-token")
+          .send({
+            commit: "b6bf264029c03888b7fb7e6db7386f3b245b77b0",
+            screenshots: [
+              { key: getSha256(image), contentType: "image/jpeg" },
+              { key: getSha256(json), contentType: "application/json" },
+            ],
+            branch: "main",
+            name: "current",
+            prNumber: 12,
+            mode: null,
+          })
+          .expect(201);
 
-          expect(res.body.screenshots).toEqual([
-            {
-              key: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-              postUrl: expect.any(String),
-              fields: expect.objectContaining({
-                "Content-Type": "image/jpeg",
-              }),
-            },
-            {
-              key: "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589",
-              postUrl: expect.any(String),
-              fields: expect.objectContaining({
-                "Content-Type": "application/json",
-              }),
-            },
-          ]);
+        expect(res.body.screenshots).toEqual([
+          {
+            key: getSha256(image),
+            postUrl: expect.any(String),
+            fields: expect.objectContaining({
+              "Content-Type": "image/jpeg",
+            }),
+          },
+          {
+            key: getSha256(json),
+            postUrl: expect.any(String),
+            fields: expect.objectContaining({
+              "Content-Type": "application/json",
+            }),
+          },
+        ]);
 
-          const [imageUpload, jsonUpload] = res.body
-            .screenshots as UploadEntry[];
-          if (
-            !imageUpload ||
-            !jsonUpload ||
-            !isSecureUpload(imageUpload) ||
-            !isSecureUpload(jsonUpload)
-          ) {
-            throw new Error("Expected two secure upload targets");
-          }
-          await uploadFileWithPostUrl(
-            imageUpload,
-            Buffer.from("secure upload"),
-            "image/jpeg",
-          );
-          await uploadFileWithPostUrl(
-            jsonUpload,
-            Buffer.from('{"ok":true}'),
-            "application/json",
-          );
-        },
-      );
+        const [imageUpload, jsonUpload] = res.body.screenshots as UploadEntry[];
+        if (
+          !imageUpload ||
+          !jsonUpload ||
+          !isSecureUpload(imageUpload) ||
+          !isSecureUpload(jsonUpload)
+        ) {
+          throw new Error("Expected two secure upload targets");
+        }
+        const tampered = await postFile(
+          imageUpload,
+          Buffer.from("other bytes"),
+          "image/jpeg",
+        );
+        expect(tampered.status).toBe(400);
+        await uploadFileWithPostUrl(imageUpload, image, "image/jpeg");
+        await uploadFileWithPostUrl(jsonUpload, json, "application/json");
+      });
 
       it("rejects requests with both legacy and secure screenshot inputs", async () => {
         await request(app)
@@ -354,6 +316,9 @@ describe("api v2", () => {
         project = await factory.Project.create({
           name: "argos",
           accountId: account.id,
+        });
+        await factory.createProjectToken({
+          projects: [project],
           token: "awesome-token",
         });
       });
@@ -499,6 +464,8 @@ describe("api v2", () => {
             conclusion: null,
             url: "http://localhost:3000/argos-ci/argos/builds/1",
             number: 1,
+            name: "current",
+            type: null,
             status: "pending",
             notification: {
               context: "argos/current",
@@ -604,6 +571,8 @@ describe("api v2", () => {
             conclusion: null,
             url: "http://localhost:3000/argos-ci/argos/builds/1",
             number: 1,
+            name: "current",
+            type: null,
             status: "pending",
             notification: {
               context: "argos/current",
@@ -646,6 +615,9 @@ describe("api v2", () => {
         project = await factory.Project.create({
           name: "argos",
           accountId: account.id,
+        });
+        await factory.createProjectToken({
+          projects: [project],
           token: "awesome-token",
         });
       });
@@ -750,6 +722,8 @@ describe("api v2", () => {
               conclusion: null,
               url: "http://localhost:3000/argos-ci/argos/builds/1",
               number: 1,
+              name: "current",
+              type: null,
               status: "pending",
               notification: {
                 context: "argos/current",

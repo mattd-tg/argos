@@ -7,6 +7,8 @@
 | `argos-deployment-<stage>`            | `us-east-1` | Customer deployment hosting — `argos-ci.live`. S3 + DynamoDB + Lambda@Edge. |
 | `argos-deployment-production-replica` | `eu-west-1` | Cross-region replica bucket for the above.                                  |
 | `argos-assets-<stage>`                | `us-east-1` | Argos's **own** frontend assets — `assets.argos-ci.com`. S3 + CloudFront.   |
+| `argos-public-files-<stage>`          | `us-east-1` | Uploads and public files — `public.argos-ci.com`. S3 + CloudFront.          |
+| `argos-files-<stage>`                 | `us-east-1` | Screenshots, diffs and media — `files.argos-ci.com`. CloudFront + Lambda.   |
 
 The two domains are unrelated and easy to confuse. `argos-ci.live` is a Route 53
 zone in this account, so the deployment stack creates its own certificate and
@@ -71,8 +73,25 @@ The document:
     //     'Roles[?contains(to_string(AssumeRolePolicyDocument), `githubusercontent`)].RoleName'
     "uploaderRoleArns": ["arn:aws:iam::<ACCOUNT_ID>:role/GitHubActionsECRPush"],
   },
+
+  "publicFiles": {
+    // Optional, with `certificateArn`; without them the distribution's own
+    // *.cloudfront.net name serves the files.
+    "domainName": "public.argos-ci.com",
+    "certificateArn": "arn:aws:acm:us-east-1:<ACCOUNT_ID>:certificate/…",
+    // Origins the browser uploads from: S3 drops the response of a POST from
+    // any other one, so the upload looks failed.
+    "allowedOrigins": ["https://app.argos-ci.com"],
+    // Whoever the app's AWS credentials belong to (`aws sts
+    // get-caller-identity` with them). Development lists the developers.
+    "appPrincipalArns": ["arn:aws:iam::<ACCOUNT_ID>:user/<APP_USER>"],
+  },
 }
 ```
+
+> `publicFiles` is required in production, for the same reason as `assets`,
+> and optional elsewhere. A development stack needs `allowedOrigins` listing
+> `https://app.argos-ci.dev:4002`.
 
 > `assets` is optional, and development omits it: the frontend is served by Vite
 > there, so the stack has nothing to serve. Production refuses to synth without
@@ -293,6 +312,121 @@ served from the app origin, because the container never stopped serving
 - **Deploying by hand:** `pnpm --filter @argos/infra exec cdk deploy <stack> -c stage=production`
 - **Changing config:** update the SSM parameter (step 4), then redeploy. Config
   is read at synth time, so a parameter change alone does nothing.
+
+## Public files stack
+
+Browser uploads and the files the app serves by URL (team avatars), described
+in `apps/backend/src/storage/public-files.ts`. CloudFront serves the bucket's
+`public/` prefix only, at its root: `https://public.argos-ci.com/avatars/<id>.png`.
+
+### One-time setup
+
+1. Issue a certificate for `public.argos-ci.com` in `us-east-1` and validate
+   it, exactly like step 2 of the runbook above.
+2. Add the `publicFiles` block to `/<stage>/cdk/config.json` (step 4 above).
+3. Deploy the stack on its own:
+
+   ```sh
+   pnpm --filter @argos/infra exec cdk deploy argos-public-files-production -c stage=production
+   ```
+
+4. Point `public.argos-ci.com` at the `DistributionDomainName` output with a
+   CNAME at the external DNS provider (DNS only on Cloudflare).
+5. Only then ship the app: `release.yml` sets `PUBLIC_FILES_BUCKET_NAME` and
+   `PUBLIC_FILES_BASE_URL` (the `PublicFilesBaseUrl` output). The CSP is
+   derived from them, so nothing else changes.
+
+Check CORS once the stack is up. S3 answers a preflight with the origin only
+when a rule allows it, and with a 403 otherwise:
+
+```sh
+curl -sS -o /dev/null -D - -X OPTIONS -H 'Origin: https://app.argos-ci.com' -H 'Access-Control-Request-Method: POST' https://argos-public-files-production.s3.us-east-1.amazonaws.com/ | grep -i -e '^HTTP' -e access-control-allow-origin
+```
+
+## Files CDN stack
+
+`files.argos-ci.com` serves screenshots, diffs and media from the screenshots
+buckets, resized and converted on request. It speaks the URL syntax of
+ImageKit, which served it until December 2026 (`?tr=w-32,h-32,c-at_max,f-webp`,
+`<video>/ik-thumbnail.jpg?tr=so-1`), because published URLs carry it: media
+Markdown in customers' pull requests, copied links, Slack messages. Never drop
+a parameter the app has emitted.
+
+The first path segment picks the bucket (`/development/`, `/test/`, else the
+root bucket), so one distribution serves every stage.
+
+### How a request is answered
+
+The viewer-request function (`cloudfront-functions/files-viewer-request.js`)
+parses `tr`, sorts the request into a kind and picks its origin:
+
+| Kind        | Request                              | Origin                                 |
+| ----------- | ------------------------------------ | -------------------------------------- |
+| `orig`      | `tr=orig-true`                       | the bucket                             |
+| `video`     | a `.mp4`, `.webm` or `.mov`, no `tr` | the bucket                             |
+| `auto`      | an image, no `tr`                    | the image Lambda (WebP), or the bucket |
+| `transform` | resize, format, quality              | the image Lambda (sharp)               |
+| `poster`    | `<video>/ik-thumbnail.jpg`           | the poster Lambda (ffmpeg, container)  |
+
+Anything outside that syntax gets a 400, logged in the function's CloudWatch
+log group (`/aws/cloudfront/function/<name>`, us-east-1). Browsers keep every
+file a year: keys are content-addressed, so the bytes behind a URL never
+change.
+
+### Operations
+
+Drop what the edge cached, after a bad image went out (browsers keep their
+copies):
+
+```sh
+aws cloudfront create-invalidation --distribution-id <DistributionId> --paths '/*'
+```
+
+Grant a new bucket to the distribution (the buckets predate the stack, so CDK
+cannot edit their policies):
+
+```sh
+node infra/scripts/grant-files-cdn.ts <bucket>
+```
+
+A new stage needs a `files` block in `/<stage>/cdk/config.json`
+(`domainNames`, a us-east-1 `certificateArn` covering them, `buckets`), and
+Docker running for the deploy (the poster function is a container image).
+
+### How the domain moved
+
+ImageKit's CloudFront distribution, in ImageKit's AWS account, held
+`files.argos-ci.com`. CloudFront routes a request by the distribution that
+holds its host name, whatever the DNS record points at, so pointing the CNAME
+here moved nothing on its own. The name moved with
+`aws cloudfront update-domain-association --domain files.argos-ci.com
+--target-resource DistributionId=<DistributionId>`, after a TXT record
+`_files.argos-ci.com` pointing at `DistributionDomainName` proved ownership.
+It needed nothing from ImageKit. The same applies to any other name a vendor's
+distribution holds.
+
+## Deployment files replicas
+
+The origin Lambda@Edge resolves every cache miss with a lookup in
+`<stage>_deployment_files`. It runs in the region of the edge cache that took
+the request, so outside `us-east-1` that lookup is a cross-region round trip.
+`DEPLOYMENT_FILES_REPLICA_BY_EDGE_REGION` in `lib/deployment-stack.ts` lists the
+edge regions that read a Global Tables replica instead, and which one. The
+others read `us-east-1`. A replica miss or error is retried in `us-east-1`
+before answering 404, since replication lags the write by about a second.
+
+Add one region per deploy. The deploy returns while the new replica is still
+`CREATING`, because seeding a copy of the production table can take longer than
+CloudFormation waits for a custom resource. Wait until it is `ACTIVE` before
+adding the next one:
+
+```bash
+aws dynamodb describe-table --table-name production_deployment_files --region us-east-1 --query 'Table.Replicas'
+```
+
+A replica is billed in its region: one replicated write per new row (about 7M
+a month in production), storage beyond the region's free 25 GB, and once, a
+restore-priced copy of the table to seed it.
 
 ## Custom domains (CloudFront SaaS Manager)
 

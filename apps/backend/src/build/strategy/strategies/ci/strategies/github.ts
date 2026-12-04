@@ -1,5 +1,4 @@
 import { invariant } from "@argos/util/invariant";
-import pRetry from "p-retry";
 
 import {
   GithubInstallation,
@@ -57,36 +56,30 @@ export const GithubStrategy: MergeBaseStrategy<
   },
 
   getMergeBaseCommitSha: async (args) => {
-    const { ctx } = args;
     // Without an installation, or with the light app, we rely on the base commit provided by the user in CLI.
     // It is already handled in the common logic, so at this point we return null.
     // Note it may indicates a bad setup.
-    if (!ctx.installation || ctx.installation.app === "light") {
+    if (!args.ctx.installation || args.ctx.installation.app === "light") {
       return null;
     }
-    const { octokit, owner, repo } = ctx;
 
-    return pRetry(
-      async () => {
-        try {
-          const { data } = await octokit.rest.repos.compareCommitsWithBasehead({
-            owner,
-            repo,
-            basehead: `${args.base}...${args.head}`,
-            per_page: 1,
-          });
-          return data.merge_base_commit.sha;
-        } catch (error) {
-          // If we can't find the base commit, then we can't give a bucket
-          if (checkOctokitErrorStatus(404, error)) {
-            return null;
-          }
+    try {
+      const { data } =
+        await args.ctx.octokit.rest.repos.compareCommitsWithBasehead({
+          owner: args.ctx.owner,
+          repo: args.ctx.repo,
+          basehead: `${args.base}...${args.head}`,
+          per_page: 1,
+        });
+      return data.merge_base_commit.sha;
+    } catch (error) {
+      // If we can't find the base commit, then we can't give a bucket
+      if (checkOctokitErrorStatus(404, error)) {
+        return null;
+      }
 
-          throw error;
-        }
-      },
-      { retries: 3 },
-    );
+      throw error;
+    }
   },
   async *listCommitPages(args) {
     // If the app is light, we just find the last bucket ancest on the base branch.
@@ -94,16 +87,19 @@ export const GithubStrategy: MergeBaseStrategy<
     // It can result into diffs that includes changes more recent than the current branch.
     // It is already handled in the common logic, so at this point we list nothing.
     // Note it may indicates a bad setup.
-    const { ctx } = args;
-    if (!ctx.installation || ctx.installation.app === "light") {
+    if (!args.ctx.installation || args.ctx.installation.app === "light") {
       return;
     }
-    const { octokit, owner, repo } = ctx;
 
     try {
-      for await (const response of octokit.paginate.iterator(
-        octokit.rest.repos.listCommits,
-        { owner, repo, sha: args.sha, per_page: 100 },
+      for await (const response of args.ctx.octokit.paginate.iterator(
+        args.ctx.octokit.rest.repos.listCommits,
+        {
+          owner: args.ctx.owner,
+          repo: args.ctx.repo,
+          sha: args.sha,
+          per_page: 100,
+        },
       )) {
         yield response.data.map((commit) => commit.sha);
       }
@@ -113,9 +109,11 @@ export const GithubStrategy: MergeBaseStrategy<
         return;
       }
       if (checkOctokitErrorStatus(404, error)) {
-        throw boom(404, `"${args.sha}" not found on repository "${repo}"`, {
-          retryable: false,
-        });
+        throw boom(
+          404,
+          `"${args.sha}" not found on repository "${args.ctx.repo}"`,
+          { retryable: false },
+        );
       }
       throw error;
     }

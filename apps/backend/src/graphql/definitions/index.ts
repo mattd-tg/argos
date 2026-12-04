@@ -9,9 +9,11 @@ import * as BuildNotificationSubscription from "./BuildNotificationSubscription"
 import * as BuildReview from "./BuildReview";
 import * as BuildReviewer from "./BuildReviewer";
 import * as Comment from "./Comment";
+import * as Commit from "./Commit";
 import * as Connection from "./Connection";
 import * as DateDefs from "./Date";
 import * as Deployment from "./Deployment";
+import * as DiffConfig from "./DiffConfig";
 import * as DiscordWebhook from "./DiscordWebhook";
 import * as GhApiInstallation from "./GhApiInstallation";
 import * as GhApiRepository from "./GhApiRepository";
@@ -39,6 +41,7 @@ import * as OriginRepository from "./OriginRepository";
 import * as PageInfo from "./PageInfo";
 import * as Plan from "./Plan";
 import * as Project from "./Project";
+import * as ProjectToken from "./ProjectToken";
 import * as PullRequest from "./PullRequest";
 import * as Repository from "./Repository";
 import * as schema from "./schema";
@@ -48,16 +51,19 @@ import * as ScreenshotDiff from "./ScreenshotDiff";
 import * as SlackInstallation from "./SlackInstallation";
 import * as Staff from "./Staff";
 import * as Team from "./Team";
+import * as TeamMemberAccess from "./TeamMemberAccess";
 import * as TeamScim from "./TeamScim";
 import * as Test from "./Test";
 import * as TestChange from "./TestChange";
 import * as TestNotificationSubscription from "./TestNotificationSubscription";
 import * as TimeSeries from "./TimeSeries";
+import * as Upload from "./Upload";
 import * as User from "./User";
 import * as UserAccessToken from "./UserAccessToken";
 import * as UserPasskey from "./UserPasskey";
 import * as UserSession from "./UserSession";
 import * as ValidationStatus from "./ValidationStatus";
+import * as Webhook from "./Webhook";
 
 export const definitions: { resolvers?: object; typeDefs?: DocumentNode }[] = [
   Account,
@@ -69,9 +75,11 @@ export const definitions: { resolvers?: object; typeDefs?: DocumentNode }[] = [
   BuildReview,
   BuildReviewer,
   Comment,
+  Commit,
   Connection,
   DateDefs,
   Deployment,
+  DiffConfig,
   GhApiInstallation,
   GhApiRepository,
   GithubAccount,
@@ -99,6 +107,7 @@ export const definitions: { resolvers?: object; typeDefs?: DocumentNode }[] = [
   PageInfo,
   Plan,
   Project,
+  ProjectToken,
   PullRequest,
   Repository,
   schema,
@@ -108,14 +117,17 @@ export const definitions: { resolvers?: object; typeDefs?: DocumentNode }[] = [
   SlackInstallation,
   Staff,
   Team,
+  TeamMemberAccess,
   TeamScim,
   Test,
   TestChange,
   TestNotificationSubscription,
   TimeSeries,
+  Upload,
   User,
   UserAccessToken,
   UserPasskey,
   UserSession,
   ValidationStatus,
+  Webhook,
 ];

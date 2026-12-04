@@ -1,6 +1,4 @@
-import { invariant } from "@argos/util/invariant";
-import { BatchWriteCommand, QueryCommand } from "@aws-sdk/lib-dynamodb";
-import pRetry from "p-retry";
+import { QueryCommand } from "@aws-sdk/lib-dynamodb";
 import { z } from "zod";
 import { ZodOpenApiOperationObject } from "zod-openapi";
 
@@ -8,19 +6,28 @@ import type { Account, Project } from "@/database/models";
 import { Deployment } from "@/database/models/Deployment";
 import { DeploymentAlias } from "@/database/models/DeploymentAlias";
 import { ProjectDomain } from "@/database/models/ProjectDomain";
-import { ensureProductionInternalProjectDomain } from "@/database/services/project-domain";
+import {
+  checkLabelHeldByAnotherProject,
+  ensureProductionInternalProjectDomain,
+} from "@/database/services/project-domain";
+import { isValidPgBigInt } from "@/database/util/biginteger";
 import { pushDeploymentNotification } from "@/deployment-notification";
 import { getDeploymentAliases } from "@/deployment/alias";
+import { registerDeploymentContent } from "@/deployment/content";
 import { invalidateDeploymentCache } from "@/deployment/invalidate";
+import { trySendProjectEvent } from "@/event/send";
+import { githubDeploymentJob } from "@/github-deployment/job";
 import { getDynamoDBClient, getTableName } from "@/storage/dynamodb";
 import { boom } from "@/util/error";
 
-import { assertAuthAttributes } from "../auth/project";
+import { assertAuthCanDeploy } from "../auth/deployment";
+import { assertAuthAttributes, findAuthProject } from "../auth/project";
 import {
   DeploymentSchema,
   serializeDeployment,
 } from "../schema/primitives/deployment";
 import {
+  forbidden,
   invalidParameters,
   notFound,
   serverError,
@@ -71,90 +78,49 @@ async function getDeploymentFileHashes(
 }
 
 /**
- * Register file hashes in the files table so future deployments can skip them.
- */
-async function registerFileHashes(
-  files: { content_hash: string; content_type: string }[],
-) {
-  const dynamo = getDynamoDBClient();
-  const tableName = getTableName("files");
-
-  // Deduplicate by content_hash
-  const seen = new Set<string>();
-  const unique = files.filter((f) => {
-    if (seen.has(f.content_hash)) {
-      return false;
-    }
-    seen.add(f.content_hash);
-    return true;
-  });
-
-  // DynamoDB BatchWriteItem supports max 25 items per request
-  const batchSize = 25;
-  for (let i = 0; i < unique.length; i += batchSize) {
-    const batch = unique.slice(i, i + batchSize);
-    let requests = batch.map((file) => ({
-      PutRequest: {
-        Item: {
-          content_hash: file.content_hash,
-          s3_key: `content/${file.content_hash}`,
-          content_type: file.content_type,
-          created_at: new Date().toISOString(),
-        },
-      },
-    }));
-
-    try {
-      await pRetry(
-        async () => {
-          const result = await dynamo.send(
-            new BatchWriteCommand({
-              RequestItems: {
-                [tableName]: requests,
-              },
-            }),
-          );
-
-          requests =
-            (result.UnprocessedItems?.[tableName] as
-              | typeof requests
-              | undefined) ?? [];
-          if (requests.length > 0) {
-            throw new Error(
-              `DynamoDB returned ${requests.length} unprocessed file hashes`,
-            );
-          }
-        },
-        {
-          retries: 5,
-        },
-      );
-    } catch {
-      throw boom(
-        500,
-        `Failed to register file hashes after retries (${requests.length} unprocessed items remain)`,
-      );
-    }
-  }
-}
-
-/**
- * Update the deployment_aliases table with the current deployment.
- * Returns the aliases.
+ * Point the aliases of the deployment at it. Returns the aliases, and the
+ * deployments that held them before.
  */
 async function updateDeploymentAliases(input: {
   deployment: Deployment;
   project: Project;
   account: Account;
   projectDomains: ProjectDomain[];
-}): Promise<ReturnType<typeof getDeploymentAliases>> {
+}): Promise<{
+  aliases: ReturnType<typeof getDeploymentAliases>;
+  previousDeploymentIds: string[];
+}> {
   const { deployment, project, account, projectDomains } = input;
-  const aliases = getDeploymentAliases({
+  const candidates = getDeploymentAliases({
     accountSlug: account.slug,
     projectName: project.name,
     deployment,
     projectDomains,
   });
+  // Branch aliases are built from names and cut to a length, so two projects
+  // can derive the same one: the project that holds a hostname keeps it.
+  // Domain aliases come from `project_domains`, which owns them already.
+  const held = await Promise.all(
+    candidates.map(
+      (alias) =>
+        alias.type === "branch" &&
+        checkLabelHeldByAnotherProject({
+          label: alias.alias,
+          projectId: project.id,
+        }),
+    ),
+  );
+  const aliases = candidates.filter((_alias, index) => !held[index]);
+  if (aliases.length === 0) {
+    return { aliases, previousDeploymentIds: [] };
+  }
+  const previousAliases = await DeploymentAlias.query()
+    .distinct("deploymentId")
+    .whereIn(
+      "alias",
+      aliases.map((alias) => alias.alias),
+    )
+    .whereNot("deploymentId", deployment.id);
   const now = new Date().toISOString();
   await DeploymentAlias.query()
     .insert(
@@ -171,9 +137,22 @@ async function updateDeploymentAliases(input: {
       deploymentId: deployment.id,
       type: DeploymentAlias.raw(`excluded.type`),
       updatedAt: now,
-    });
+    })
+    // Another project may have taken a branch alias since the check above.
+    .where((builder) =>
+      builder
+        .where(DeploymentAlias.raw(`excluded.type`), "domain")
+        .orWhereExists(
+          Deployment.query()
+            .whereColumn("deployments.id", "deployment_aliases.deploymentId")
+            .where("deployments.projectId", project.id),
+        ),
+    );
 
-  return aliases;
+  return {
+    aliases,
+    previousDeploymentIds: previousAliases.map((alias) => alias.deploymentId),
+  };
 }
 
 export const finalizeDeploymentOperation = {
@@ -182,7 +161,7 @@ export const finalizeDeploymentOperation = {
   description:
     "Mark a deployment as ready once all of its files have been uploaded. Argos assigns the deployment's aliases and starts serving it.",
   tags: ["Deployments"],
-  security: projectTokenAuth,
+  security: projectTokenAuth(["deployments:write"]),
   requestParams: {
     path: z.object({
       deploymentId: z.string().meta({ description: "The deployment ID" }),
@@ -199,6 +178,7 @@ export const finalizeDeploymentOperation = {
     },
     "400": invalidParameters,
     "401": unauthorized,
+    "403": forbidden,
     "404": notFound,
     "500": serverError,
   },
@@ -209,20 +189,26 @@ export const finalizeDeployment: CreateAPIHandler = ({ post }) => {
     const { deploymentId } = req.ctx.params;
     const [auth, initialDeployment] = await Promise.all([
       req.ctx.auth(),
-      Deployment.query().findById(deploymentId),
+      isValidPgBigInt(deploymentId)
+        ? Deployment.query().findById(deploymentId)
+        : null,
     ]);
-    const { project } = auth;
-
     let deployment = initialDeployment;
     if (!deployment) {
       throw boom(404, "Deployment not found");
     }
 
-    if (deployment.projectId !== auth.project.id) {
+    const project = findAuthProject(auth, deployment.projectId);
+    if (!project) {
       throw boom(401, "Unauthorized");
     }
 
     assertAuthAttributes(auth, { sha: deployment.commitSha });
+    await assertAuthCanDeploy(auth, {
+      project,
+      environment: deployment.environment,
+      branch: deployment.branch,
+    });
 
     if (deployment.status !== "pending") {
       throw boom(400, "Deployment is not in pending status");
@@ -231,19 +217,18 @@ export const finalizeDeployment: CreateAPIHandler = ({ post }) => {
     // Get all file hashes from this deployment
     const files = await getDeploymentFileHashes(deploymentId);
 
-    // Register hashes into the files table for deduplication
-    await registerFileHashes(files);
+    await registerDeploymentContent({ deployment, files });
 
-    [deployment] = await Promise.all([
+    const [readyDeployment, projectWithAccount] = await Promise.all([
       // Update deployment status to ready
       deployment.$query().patchAndFetch({
         status: "ready",
       }),
       project.$fetchGraph("account"),
     ]);
+    deployment = readyDeployment;
 
-    const { account } = project;
-    invariant(account, "Account relation not fetched");
+    const { account } = projectWithAccount;
 
     const isProduction = deployment.environment === "production";
 
@@ -259,7 +244,7 @@ export const finalizeDeployment: CreateAPIHandler = ({ post }) => {
         )
       : [];
 
-    const aliases = await updateDeploymentAliases({
+    const { aliases, previousDeploymentIds } = await updateDeploymentAliases({
       deployment,
       project,
       account,
@@ -275,6 +260,12 @@ export const finalizeDeployment: CreateAPIHandler = ({ post }) => {
       pushDeploymentNotification({
         deploymentId: deployment.id,
         type: "success",
+      }),
+      githubDeploymentJob.push(...previousDeploymentIds),
+      trySendProjectEvent({
+        name: "deployment.ready",
+        deployment,
+        project: projectWithAccount,
       }),
     ]);
 

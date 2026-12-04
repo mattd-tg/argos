@@ -1,15 +1,22 @@
 import "../setup";
+import { teamAvatarJob } from "@/account/domain-avatar";
+import { processInactiveAccounts } from "@/account/inactivity";
 import { checkExpiringSamlCertificates } from "@/auth/saml-certificate-expiration";
 import { job as automationActionRunJob } from "@/automation/job";
 import { job as buildJob } from "@/build";
 import { job as buildNotificationJob } from "@/build-notification";
+import { partialBuildJob } from "@/build/partial";
+import { commitJob } from "@/commit/job";
 import config from "@/config";
+import { purgeClosedAccounts } from "@/database/services/closed-account";
 import {
   enqueueMonthlyReports,
   monthlyReportJob,
 } from "@/database/services/monthly-report";
 import { job as deploymentNotificationJob } from "@/deployment-notification";
 import { reconcilePendingCustomDomains } from "@/deployment/custom-domain";
+import { purgeProjectEvents } from "@/event/feed";
+import { githubDeploymentJob } from "@/github-deployment/job";
 import { githubPullRequestJob } from "@/github-pull-request/job";
 import { syncGithubMarketplacePlanPrices } from "@/github/marketplace";
 import { createJobWorker } from "@/job-core";
@@ -21,11 +28,13 @@ import { notificationWorkflowJob } from "@/notification/workflow-job";
 import { purgeAbandonedClients } from "@/oauth/clients";
 import { originPullRequestJob } from "@/origin-pull-request/job";
 import { originInstallationSyncJob } from "@/origin/synchronize-job";
+import { warnExpiringProjectTokens } from "@/project-token/expiration";
 import { job as screenshotDiffJob } from "@/screenshot-diff";
 import { checkIsStripeConfigured } from "@/stripe";
 import { syncStripeInvoices } from "@/stripe/invoice-mirror";
 import { job as synchronizeJob } from "@/synchronize";
 import { scheduleCron } from "@/util/cron";
+import { webhookDeliveryJob } from "@/webhook/job";
 
 // Even though prod-ro queues are local, every job handler writes to the
 // database and to third parties — nothing a worker does makes sense against
@@ -48,12 +57,50 @@ scheduleCron("saml-certificate-expiration", "0 * * * *", (context) =>
   checkExpiringSamlCertificates(context.date),
 );
 
+scheduleCron("project-token-expiration", "40 * * * *", (context) =>
+  warnExpiringProjectTokens(context.date),
+);
+
 // Media retention. Hourly rather than daily: a 30-day promise measured in hours
 // is a promise, and a purge that only runs at midnight piles a day of deletions
 // into one pass.
 scheduleCron("media-retention", "15 * * * *", (context) =>
   purgeExpiredMedia(context.date),
 );
+
+scheduleCron("project-event-retention", "55 * * * *", (context) =>
+  purgeProjectEvents(context.date),
+);
+
+scheduleCron("account-inactivity", "33 * * * *", (context) =>
+  processInactiveAccounts(context.date),
+);
+
+scheduleCron("closed-account-retention", "50 4 * * *", (context) =>
+  purgeClosedAccounts(context.date),
+);
+
+// Jobs pushed after their row commits, from a request or a step nothing
+// retries. A job pushed from inside another job is left out: the parent's retry
+// pushes it again. For notification messages that retry inserts new rows, so
+// re-pushing the old ones would send an email twice.
+const requeuedJobs = [
+  automationActionRunJob,
+  buildJob,
+  buildNotificationJob,
+  commitJob,
+  deploymentNotificationJob,
+  githubPullRequestJob,
+  notificationWorkflowJob,
+  originPullRequestJob,
+  synchronizeJob,
+  webhookDeliveryJob,
+];
+scheduleCron("stalled-job-requeue", "*/10 * * * *", async (context) => {
+  await Promise.all(
+    requeuedJobs.map((job) => job.requeueStalled(context.date)),
+  );
+});
 
 // Anonymous client registrations nobody authorized. Hourly, so an abandoned
 // registration outlives its day by an hour at most.
@@ -95,14 +142,19 @@ createJobWorker(
   automationActionRunJob,
   buildJob,
   buildNotificationJob,
+  commitJob,
   deploymentNotificationJob,
+  githubDeploymentJob,
   githubPullRequestJob,
   mediaDiffJob,
   notificationMessageJob,
   notificationWorkflowJob,
   originInstallationSyncJob,
   originPullRequestJob,
+  partialBuildJob,
   synchronizeJob,
   screenshotDiffJob,
   monthlyReportJob,
+  teamAvatarJob,
+  webhookDeliveryJob,
 );

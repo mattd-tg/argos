@@ -4,10 +4,12 @@ import { GitbeakerRequestError } from "@gitbeaker/rest";
 import gqlTag from "graphql-tag";
 import type { PartialModelRow } from "objection";
 
+import { publishAccountChanged, watchAccount } from "@/account/account-events";
 import { getAccountAvatar } from "@/account/avatar";
 import { disconnectGitHubAuth } from "@/auth/github";
 import { disconnectGitLabAuth } from "@/auth/gitlab";
 import { disconnectGoogleAuth } from "@/auth/google";
+import { signInstallState } from "@/auth/install-state";
 import { completeLogin } from "@/auth/login";
 import { assertNativeLoginAllowed } from "@/auth/native-login";
 import config from "@/config";
@@ -16,14 +18,20 @@ import {
   authenticateWithEmail,
   checkAccountSlug,
   parseAccountName,
+  parseTeamName,
   requestEmailSignin,
   requestEmailSignup,
 } from "@/database/services/account";
 import {
   getRestrictedVisibleProjectIds,
+  getProjectVisibility,
   queryAccountProjects,
 } from "@/database/services/project";
-import { getSpendLimitThreshold } from "@/database/services/spend-limit";
+import {
+  checkHasSpendLimit,
+  getSpendLimitAlertData,
+  getSpendLimitThreshold,
+} from "@/database/services/spend-limit";
 import { queryActiveTests } from "@/database/services/test";
 import { isValidPgBigInt } from "@/database/util/biginteger";
 import { getGitlabClient, getGitlabClientFromAccount } from "@/gitlab";
@@ -36,7 +44,6 @@ import {
   checkOriginEnabled,
   getOriginInstallUrl,
   originInstallationSyncJob,
-  signOriginInstallState,
 } from "@/origin";
 import { boltApp } from "@/slack/app";
 import { uninstallSlackInstallation } from "@/slack/helpers";
@@ -48,14 +55,22 @@ import {
   IAccountPermission,
   IAccountSubscriptionStatus,
   IResolvers,
+  ISubscriptionAccountChangedArgs,
+  IUpdateAccountInput,
 } from "../__generated__/resolver-types";
 import type { Context } from "../context";
-import { getAdminAccount } from "../services/account";
+import {
+  assertAccountPermission,
+  assertTeamAuthMethodSatisfied,
+  getAccountWithPermission,
+  getAdminAccount,
+} from "../services/account";
 import { getVisibleProjectIds } from "../services/project";
 import { primeActiveTestMetrics } from "../services/test";
 import {
   badUserInput,
   forbidden,
+  notFound,
   toGraphQLError,
   unauthenticated,
 } from "../util";
@@ -96,6 +111,8 @@ export const typeDefs = gql`
 
   enum AccountPermission {
     admin
+    "Manage the plan, spend limit and invoices"
+    billing
     view
   }
 
@@ -224,9 +241,9 @@ export const typeDefs = gql`
     msTeamsWebhooks: [MsTeamsWebhook!]!
     discordWebhooks: [DiscordWebhook!]!
     githubAccount: GithubAccount
-    "The Cursor Origin installation linked to the account."
+    "The Grok Origin installation linked to the account."
     originInstallation: OriginInstallation
-    "URL to install the Argos app on Cursor Origin for this account, admins only."
+    "URL to install the Argos app on Grok Origin for this account, admins only."
     originInstallUrl: String
     metrics(input: AccountMetricsInput!): AccountMetrics!
     meteredSpendLimitByPeriod: Int
@@ -290,7 +307,7 @@ export const typeDefs = gql`
     updateAccount(input: UpdateAccountInput!): Account!
     "Uninstall Slack"
     uninstallSlack(input: UninstallSlackInput!): Account!
-    "Refresh the repositories reachable through the account's Cursor Origin installation"
+    "Refresh the repositories reachable through the account's Grok Origin installation"
     syncOriginInstallation(input: SyncOriginInstallationInput!): Account!
     "Disconnect GitHub Account"
     disconnectGitHubAuth(input: DisconnectGitHubAuthInput!): Account!
@@ -304,6 +321,15 @@ export const typeDefs = gql`
     requestEmailSignin(email: String!): Boolean!
     "Authenticate from email"
     authenticateWithEmail(input: AuthFromEmailInput!): AuthPayload!
+  }
+
+  type AccountChangeEvent {
+    account: Account!
+  }
+
+  extend type Subscription {
+    "Emitted with the account when the subscription starts, then whenever its name, slug or avatar set on Argos changes"
+    accountChanged(accountId: ID!): AccountChangeEvent!
   }
 `;
 
@@ -324,27 +350,39 @@ async function accountByIdResolver(
   if (!account) {
     return null;
   }
-  const permissions = await account.$getPermissions(ctx.auth.user, {
-    enforceSSO: true,
-  });
+  return checkAccountVisible(account, ctx);
+}
+
+/**
+ * The account when the viewer may see it, `null` otherwise. A member kept out
+ * by the team's required sign-in method is told to sign in with it instead.
+ */
+async function checkAccountVisible(
+  account: Account,
+  ctx: Context,
+): Promise<Account | null> {
+  const permissions = await account.$getPermissions(ctx.auth);
   if (!permissions.includes("view")) {
+    await assertTeamAuthMethodSatisfied(account, ctx.auth);
     return null;
   }
   return account;
 }
 
+const SPEND_LIMIT_FIELDS = new Set<string>([
+  "meteredSpendLimitByPeriod",
+  "blockWhenSpendLimitIsReached",
+] satisfies (keyof IUpdateAccountInput)[]);
+
 /**
- * Billing reads what the account is charged, which no member below admin is
- * entitled to see.
+ * Whether `input` changes the spend limit and nothing else: the one update a
+ * billing member may make. Everything else on the account is administration.
  */
-async function assertAccountAdmin(
-  account: Account,
-  ctx: Context,
-): Promise<void> {
-  const permissions = await account.$getPermissions(ctx.auth?.user ?? null);
-  if (!permissions.includes("admin")) {
-    throw forbidden("user is not an admin of the account");
-  }
+function checkIsSpendLimitUpdate(input: Record<string, unknown>): boolean {
+  const fields = Object.keys(input);
+  return (
+    fields.length > 0 && fields.every((field) => SPEND_LIMIT_FIELDS.has(field))
+  );
 }
 
 export const commonAccountResolvers: IResolvers["Team"] = {
@@ -362,8 +400,12 @@ export const commonAccountResolvers: IResolvers["Team"] = {
     if (!auth) {
       throw unauthenticated();
     }
-    const query = queryAccountProjects({ account, user: auth.user });
+    const query = queryAccountProjects({
+      account,
+      visibility: await getProjectVisibility({ account, auth }),
+    });
     if (!query) {
+      await assertTeamAuthMethodSatisfied(account, auth);
       throw unauthenticated();
     }
     const result = await query.range(args.after, args.after + args.first - 1);
@@ -380,7 +422,7 @@ export const commonAccountResolvers: IResolvers["Team"] = {
     }
     const projectIds = await getVisibleProjectIds({
       account,
-      user: auth.user,
+      auth,
     });
     if (projectIds.length === 0) {
       return {
@@ -415,7 +457,7 @@ export const commonAccountResolvers: IResolvers["Team"] = {
     return manager.getAdditionalScreenshotCost();
   },
   invoices: async (account, args, ctx) => {
-    await assertAccountAdmin(account, ctx);
+    await assertAccountPermission(account, ctx.auth, "billing");
     if (!account.stripeCustomerId) {
       return {
         pageInfo: { totalCount: 0, hasNextPage: false, isEmpty: true },
@@ -432,7 +474,7 @@ export const commonAccountResolvers: IResolvers["Team"] = {
     return paginateResult({ result, after: args.after, first: args.first });
   },
   upcomingInvoice: async (account, _args, ctx) => {
-    await assertAccountAdmin(account, ctx);
+    await assertAccountPermission(account, ctx.auth, "billing");
     return getUpcomingInvoice(account);
   },
   includedScreenshots: async (account) => {
@@ -465,14 +507,14 @@ export const commonAccountResolvers: IResolvers["Team"] = {
     return manager.getPlan();
   },
   permissions: async (account, _args, ctx) => {
-    const permissions = await account.$getPermissions(ctx.auth?.user ?? null);
+    const permissions = await account.$getPermissions(ctx.auth);
     return permissions as IAccountPermission[];
   },
   gitlabAccessToken: async (account, _args, ctx) => {
     if (!account.gitlabAccessToken) {
       return null;
     }
-    const permissions = await account.$getPermissions(ctx.auth?.user ?? null);
+    const permissions = await account.$getPermissions(ctx.auth);
     if (!permissions.includes("admin")) {
       return `••••••••`;
     }
@@ -484,7 +526,7 @@ export const commonAccountResolvers: IResolvers["Team"] = {
   glNamespaces: async (account, _args, ctx) => {
     // Listed with the account's own GitLab token, which reaches namespaces no
     // visitor of a public project should learn about.
-    const permissions = await account.$getPermissions(ctx.auth?.user ?? null);
+    const permissions = await account.$getPermissions(ctx.auth);
     if (!permissions.includes("admin")) {
       return null;
     }
@@ -536,7 +578,7 @@ export const commonAccountResolvers: IResolvers["Team"] = {
     }
     // Origin repositories are never public, and the installation exposes every
     // one it reaches — so this is admin-only, like the install URL below.
-    const permissions = await account.$getPermissions(ctx.auth?.user ?? null);
+    const permissions = await account.$getPermissions(ctx.auth);
     if (!permissions.includes("admin")) {
       return null;
     }
@@ -556,12 +598,12 @@ export const commonAccountResolvers: IResolvers["Team"] = {
     if (!config.get("origin.appId")) {
       return null;
     }
-    const permissions = await account.$getPermissions(ctx.auth?.user ?? null);
+    const permissions = await account.$getPermissions(ctx.auth);
     if (!permissions.includes("admin")) {
       return null;
     }
     return getOriginInstallUrl({
-      state: signOriginInstallState({ accountId: account.id }),
+      state: signInstallState("origin-install", { accountId: account.id }),
     });
   },
   githubAccount: async (account, _args, ctx) => {
@@ -578,7 +620,7 @@ export const commonAccountResolvers: IResolvers["Team"] = {
     // list every project behind it, private ones included.
     const visibleProjectIds = await getRestrictedVisibleProjectIds({
       account,
-      user: ctx.auth.user,
+      auth: ctx.auth,
     }).catch((error: unknown) => {
       throw toGraphQLError(error);
     });
@@ -622,26 +664,53 @@ export const resolvers: IResolvers = {
   },
   Query: {
     account: async (_root, args, ctx) => {
+      if (!ctx.auth) {
+        return null;
+      }
       const account = await Account.query().findOne({ slug: args.slug });
       if (!account) {
         return null;
       }
-      const permissions = await account.$getPermissions(
-        ctx.auth?.user ?? null,
-        { enforceSSO: true },
-      );
-      if (!permissions.includes("view")) {
-        return null;
-      }
-      return account;
+      return checkAccountVisible(account, ctx);
     },
     accountById: accountByIdResolver,
     teamById: accountByIdResolver,
   },
+  Subscription: {
+    accountChanged: {
+      // Authorize before opening the stream so an unpermitted subscription is
+      // rejected upfront rather than after the first event.
+      subscribe: async (_root, args, ctx) => {
+        const account = await accountByIdResolver(
+          null,
+          { id: args.accountId },
+          ctx,
+        );
+        if (!account) {
+          throw notFound("Account not found");
+        }
+        return watchAccount(account.id);
+      },
+      resolve: async (
+        _change: unknown,
+        args: ISubscriptionAccountChangedArgs,
+      ) => {
+        const account = await Account.query().findById(args.accountId);
+        if (!account) {
+          throw notFound("Account not found");
+        }
+        return { account };
+      },
+    },
+  },
   Mutation: {
     updateAccount: async (_root, args, ctx) => {
       const { id, ...input } = args.input;
-      const account = await getAdminAccount({ id, user: ctx.auth?.user });
+      const account = await getAccountWithPermission({
+        id,
+        auth: ctx.auth,
+        permission: checkIsSpendLimitUpdate(input) ? "billing" : "admin",
+      });
 
       const data: PartialModelRow<Account> = {};
 
@@ -672,7 +741,13 @@ export const resolvers: IResolvers = {
         // `null` clears the name, which the column allows; anything else has to
         // fit it, or the model rejects it as an error nothing maps.
         try {
-          data.name = input.name === null ? null : parseAccountName(input.name);
+          if (input.name === null) {
+            data.name = null;
+          } else if (account.type === "team") {
+            data.name = parseTeamName(input.name);
+          } else {
+            data.name = parseAccountName(input.name);
+          }
         } catch (error) {
           throw toGraphQLError(error);
         }
@@ -729,6 +804,9 @@ export const resolvers: IResolvers = {
 
       const previousAccount = account.$clone();
       const updatedAccount = await account.$query().patchAndFetch(data);
+      if (data.name !== undefined || data.slug !== undefined) {
+        await publishAccountChanged(account.id);
+      }
 
       // If the spend limit has been updated, we may need to notify.
       if (
@@ -750,23 +828,20 @@ export const resolvers: IResolvers = {
           ]);
 
           // If there is threshold, we don't need to notify.
-          if (!threshold) {
+          if (!threshold || !checkHasSpendLimit(updatedAccount)) {
             return;
           }
 
           // If the threshold is above the previous one, we notify.
           if (previousThreshold === null || threshold > previousThreshold) {
-            const owners = await updatedAccount.$getOwnerIds();
             await sendNotification({
               type: "spend_limit",
-              data: {
-                accountName: updatedAccount.name,
-                accountSlug: updatedAccount.slug,
-                blockWhenSpendLimitIsReached:
-                  updatedAccount.blockWhenSpendLimitIsReached,
+              data: await getSpendLimitAlertData({
+                account: updatedAccount,
                 threshold,
-              },
-              recipients: owners,
+              }),
+              recipients:
+                await updatedAccount.$getUserIdsWithPermission("billing"),
             });
           }
         })();
@@ -778,9 +853,8 @@ export const resolvers: IResolvers = {
       const { accountId } = args.input;
       const account = await getAdminAccount({
         id: accountId,
-        user: ctx.auth?.user,
-        withGraphFetched: "slackInstallation",
-      });
+        auth: ctx.auth,
+      }).then((account) => account.$fetchGraph("slackInstallation"));
       if (!account.slackInstallation) {
         return account;
       }
@@ -794,7 +868,7 @@ export const resolvers: IResolvers = {
       const { accountId } = args.input;
       const account = await getAdminAccount({
         id: accountId,
-        user: ctx.auth?.user,
+        auth: ctx.auth,
       });
       if (!account.originInstallationId) {
         return account;
@@ -806,7 +880,7 @@ export const resolvers: IResolvers = {
       const { accountId } = args.input;
       const account = await getAdminAccount({
         id: accountId,
-        user: ctx.auth?.user,
+        auth: ctx.auth,
       });
       return disconnectGitHubAuth(account);
     },
@@ -814,7 +888,7 @@ export const resolvers: IResolvers = {
       const { accountId } = args.input;
       const account = await getAdminAccount({
         id: accountId,
-        user: ctx.auth?.user,
+        auth: ctx.auth,
       });
       return disconnectGitLabAuth(account);
     },
@@ -822,7 +896,7 @@ export const resolvers: IResolvers = {
       const { accountId } = args.input;
       const account = await getAdminAccount({
         id: accountId,
-        user: ctx.auth?.user,
+        auth: ctx.auth,
       });
       return disconnectGoogleAuth(account);
     },

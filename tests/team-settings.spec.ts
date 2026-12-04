@@ -1,7 +1,18 @@
 import { expect } from "@playwright/test";
 
-import { TeamUser } from "../apps/backend/src/database/models";
-import { createUserAccount } from "../apps/backend/src/database/seeds";
+import {
+  OAuthGrant,
+  OAuthGrantAccount,
+  TeamUser,
+  UserAccessToken,
+  UserAccessTokenScope,
+} from "../apps/backend/src/database/models";
+import {
+  createOAuthClient,
+  createProject,
+  createUserAccount,
+} from "../apps/backend/src/database/seeds";
+import { hashToken } from "../apps/backend/src/database/services/crypto";
 import { loggedTest } from "./logged-test";
 import { ensureTeamOwner, getUniqueTestIdentifier, screenshot } from "./util";
 
@@ -42,6 +53,45 @@ loggedTest("team settings - members", async ({ page, team, auth }) => {
       [auth.account.name]: "John Doe",
     },
   });
+});
+
+loggedTest("team settings - tokens", async ({ page, team, project }) => {
+  await createProject({ accountId: team.account.id, name: "glitter" });
+  await page.goto(`/${team.account.slug}/settings/tokens`);
+  await expect(
+    page.getByRole("heading", { name: "Project tokens" }),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Create token" }).click();
+  const dialog = page.getByRole("dialog", { name: "Create Project Token" });
+  await dialog.getByRole("textbox", { name: "Token name" }).fill("Monorepo CI");
+  await dialog.getByRole("checkbox", { name: project.name }).click();
+  await dialog.getByRole("checkbox", { name: "glitter" }).click();
+  await dialog.getByRole("radio", { name: "Advanced" }).click();
+  await dialog.getByRole("checkbox", { name: /Read media/ }).click();
+  await dialog.getByRole("checkbox", { name: /Upload media/ }).click();
+  await dialog.getByRole("combobox").click();
+  await page.getByRole("option", { name: "No expiration" }).click();
+  await dialog.getByRole("button", { name: "Create token" }).click();
+
+  const confirmDialog = page.getByRole("alertdialog", {
+    name: "Create a Token That Never Expires?",
+  });
+  await confirmDialog
+    .getByRole("button", { name: "Create without expiration" })
+    .click();
+  const createdDialog = page.getByRole("dialog", {
+    name: "Project Token Created",
+  });
+  await createdDialog.getByRole("button", { name: "Close" }).click();
+  await expect(createdDialog).toBeHidden();
+
+  const row = page.getByRole("row").filter({ hasText: "Monorepo CI" });
+  await expect(row).toContainText(`glitter, ${project.name}`);
+  await expect(row).toContainText(
+    "Upload builds, Upload deployments, Read projects",
+  );
+  await screenshot(page, "team-settings-tokens");
 });
 
 loggedTest("team settings - integrations", async ({ page, team }) => {
@@ -190,5 +240,89 @@ loggedTest(
         userId: member.user.id,
       }),
     ).toBeUndefined();
+  },
+);
+
+loggedTest(
+  "team settings - revoke the access of member tokens and applications",
+  async ({ page, team }, testInfo) => {
+    const id = getUniqueTestIdentifier(testInfo);
+    const member = await createUserAccount({
+      email: `walter-${id}@acme.com`,
+      name: "Walter Skinner",
+      slug: `walter-${id}`,
+    });
+    await TeamUser.query().insert({
+      teamId: team.team.id,
+      userId: member.user.id,
+      userLevel: "member",
+    });
+    const token = await UserAccessToken.query().insertAndFetch({
+      userId: member.user.id,
+      name: "Release script",
+      token: hashToken(UserAccessToken.generateToken()),
+      source: "user",
+      expireAt: null,
+      lastUsedAt: null,
+    });
+    await UserAccessTokenScope.query().insert({
+      userAccessTokenId: token.id,
+      accountId: team.account.id,
+    });
+    const client = await createOAuthClient({
+      clientId: `acme-dashboard-${id}`,
+      clientName: "Acme dashboard",
+      redirectUris: ["http://localhost/callback"],
+    });
+    const grant = await OAuthGrant.query().insertAndFetch({
+      userId: member.user.id,
+      oauthClientId: client.id,
+      scopes: ["profile", "projects:read"],
+      lastUsedAt: null,
+      revokedAt: null,
+    });
+    await OAuthGrantAccount.query().insert({
+      oauthGrantId: grant.id,
+      accountId: team.account.id,
+    });
+
+    await page.goto(`/${team.account.slug}/settings/tokens`);
+    const tokenRow = page
+      .getByRole("row")
+      .filter({ hasText: "Release script" });
+    await expect(tokenRow).toContainText("Walter Skinner");
+    const appRow = page.getByRole("row").filter({ hasText: "Acme dashboard" });
+    await expect(appRow).toContainText("Walter Skinner");
+    await screenshot(page, "team-settings-member-access");
+
+    await tokenRow
+      .getByRole("button", { name: "Release script options" })
+      .click();
+    await page.getByRole("option", { name: "Revoke access" }).click();
+    const tokenDialog = page.getByRole("alertdialog", {
+      name: "Revoke Token Access",
+    });
+    await tokenDialog.getByRole("button", { name: "Revoke access" }).click();
+    await expect(tokenDialog).toBeHidden();
+    await expect(tokenRow).toBeHidden();
+
+    await appRow
+      .getByRole("button", { name: "Acme dashboard options" })
+      .click();
+    await page.getByRole("option", { name: "Revoke access" }).click();
+    const appDialog = page.getByRole("alertdialog", {
+      name: "Revoke Application Access",
+    });
+    await appDialog.getByRole("button", { name: "Revoke access" }).click();
+    await expect(appDialog).toBeHidden();
+    await expect(appRow).toBeHidden();
+
+    await page.reload();
+    await expect(
+      page.getByText("No member has a token with access to this team."),
+    ).toBeVisible();
+    await expect(
+      page.getByText("No member has authorized an application on this team."),
+    ).toBeVisible();
   },
 );

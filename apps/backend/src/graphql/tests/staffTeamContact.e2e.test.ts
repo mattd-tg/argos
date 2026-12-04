@@ -2,7 +2,7 @@ import { invariant } from "@argos/util/invariant";
 import request from "supertest";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { StaffTeamContact } from "@/database/models";
+import { TeamOutreach } from "@/database/models";
 import { factory, setupDatabase } from "@/database/testing";
 
 import { apolloServer, createApolloMiddleware } from "../apollo";
@@ -71,7 +71,6 @@ async function createViewer(options: { staff: boolean }) {
   invariant(userAccount.user, "user not fetched");
   await userAccount.user.$query().patch({ staff: options.staff });
   await userAccount.$fetchGraph("user");
-  invariant(userAccount.user, "user not fetched");
 
   return { userAccount, user: userAccount.user };
 }
@@ -261,10 +260,10 @@ describe("GraphQL staff team contact", () => {
     }
 
     // The unique constraint would otherwise blow up on the second click.
-    const contacts = await StaffTeamContact.query().where(
-      "teamId",
-      teamAccount.teamId!,
-    );
+    const contacts = await TeamOutreach.query().where({
+      teamId: teamAccount.teamId!,
+      type: "trial",
+    });
     expect(contacts).toHaveLength(1);
   });
 

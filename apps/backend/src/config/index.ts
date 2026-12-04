@@ -264,7 +264,7 @@ export function createConfig() {
     },
     assets: {
       baseUrl: {
-        doc: "Origin the content-hashed frontend assets are served from, e.g. `https://assets.argos-ci.com`. Empty serves them from the app origin itself, which is what development and the E2E build do. Set it here *and* as the `ASSETS_BASE_URL` build arg — the value is baked into the built HTML by Vite, and repeated here so the CSP can authorise it.",
+        doc: "Origin the content-hashed frontend assets are served from, e.g. `https://assets.argos-ci.com`. Empty serves them from the app origin itself, which is what development and the E2E build do. Set it here *and* as the `ASSETS_BASE_URL` build arg. The value is baked into the built HTML by Vite, and repeated here so the CSP can authorise it.",
         format: String,
         default: "",
         env: "ASSETS_BASE_URL",
@@ -398,6 +398,20 @@ export function createConfig() {
         env: "S3_PUBLIC_IMAGE_BASE_URL",
       },
     },
+    publicFiles: {
+      bucketName: {
+        doc: "S3 bucket for files uploaded from the browser and files served to anyone with the URL (team avatars), created by the infra public files stack",
+        format: String,
+        default: "argos-public-files-development",
+        env: "PUBLIC_FILES_BUCKET_NAME",
+      },
+      baseUrl: {
+        doc: "URL public files are served from: the public files stack's CloudFront distribution. Empty serves them from the bucket through signed URLs.",
+        format: String,
+        default: "",
+        env: "PUBLIC_FILES_BASE_URL",
+      },
+    },
     github: {
       appId: {
         doc: "App ID",
@@ -450,6 +464,11 @@ export function createConfig() {
         default: "",
         env: "GITHUB_PROXY_URL",
       },
+      retryDelay: {
+        doc: "Milliseconds before retrying a GitHub request that failed with a server or network error. Doubles on each retry.",
+        format: "nat",
+        default: 1000,
+      },
       proxyIpAddresses: {
         doc: "Public IP addresses GitHub sees on requests sent through the proxy, which teams with Static IP add to their IP allow list",
         format: "string-array",
@@ -488,7 +507,7 @@ export function createConfig() {
     },
     origin: {
       appId: {
-        doc: "Cursor Origin app ID (`app_…`), also the JWT issuer and key ID",
+        doc: "Grok Origin app ID (`app_…`), also the JWT issuer and key ID",
         format: String,
         default: "",
         env: "ORIGIN_APP_ID",
@@ -808,6 +827,14 @@ export function createConfig() {
         },
       },
     },
+    webhooks: {
+      allowPrivateNetwork: {
+        doc: "Let webhooks target loopback and private addresses over plain HTTP, for tests and local development. Never enable it in production: any account admin could then make Argos call internal services.",
+        format: Boolean,
+        default: false,
+        env: "WEBHOOKS_ALLOW_PRIVATE_NETWORK",
+      },
+    },
     dynamodb: {
       endpoint: {
         doc: "DynamoDB endpoint (for local development)",
@@ -819,6 +846,7 @@ export function createConfig() {
         doc: "Stage prefix for DynamoDB tables",
         format: String,
         default: "development",
+        env: "DYNAMODB_STAGE",
       },
     },
     sqids: {

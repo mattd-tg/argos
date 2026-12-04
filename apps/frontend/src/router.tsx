@@ -10,6 +10,7 @@ import {
   useRouteError,
 } from "react-router";
 
+import { config } from "@/config";
 import { Layout } from "@/containers/Layout";
 import {
   desktopRouteHandle,
@@ -20,10 +21,15 @@ import {
 import { AuthenticationError, logout } from "./containers/Auth";
 import { ErrorPage } from "./pages/ErrorPage";
 import { NotFound } from "./pages/NotFound";
-import { RequireSAMLLogin } from "./pages/RequireSAMLLogin";
+import { RequireTeamSignIn } from "./pages/RequireTeamSignIn";
 import { Loader } from "./ui/Loader";
 import { TooltipProvider } from "./ui/Tooltip";
-import { checkIsErrorCode } from "./util/error";
+import {
+  checkHasJustReloaded,
+  checkIsReloadableError,
+  getReloadURL,
+} from "./util/reload";
+import { getRequiredTeamSignIn } from "./util/team-auth-method";
 
 function ViewportRoot() {
   return (
@@ -46,50 +52,14 @@ function Root() {
   );
 }
 
-/**
- * Check if the error is a failed to fetch error.
- */
-const DYNAMIC_IMPORT_MODULE_FAILED_TO_LOAD = [
-  // Blink
-  /Failed to fetch/,
-  // Firefox
-  /error loading dynamically imported module/,
-  // Safari
-  /Importing a module script failed./,
-];
-
-function checkIsFailedToFetchError(error: unknown) {
-  return (
-    error instanceof Error &&
-    DYNAMIC_IMPORT_MODULE_FAILED_TO_LOAD.some((regex) =>
-      regex.test(error.message),
-    )
-  );
-}
-
-/**
- * Check if the app is in the reloaded state.
- * If so, we will notify the error on Sentry.
- */
-function checkHasReloaded() {
-  const url = new URL(window.location.href);
-  const reloadParam = url.searchParams.get("reload");
-  if (!reloadParam) {
-    return false;
-  }
-  const reloadTimestamp = new Date(reloadParam).getTime();
-  if (Number.isNaN(reloadTimestamp)) {
-    return false;
-  }
-  const elapsed = Date.now() - reloadTimestamp;
-  // We allow a 10s window (time to load) to consider the reload param valid.
-  return elapsed < 10_000;
-}
-
 function RootErrorBoundary() {
   const error = useRouteError();
-  const shouldReload = checkIsFailedToFetchError(error) && !checkHasReloaded();
-  const isSAMLRequired = checkIsErrorCode(error, "SAML_SSO_REQUIRED");
+  // An error that comes back right after a reload is reported instead.
+  const shouldReload =
+    checkIsReloadableError(error) &&
+    !checkHasJustReloaded(new URL(window.location.href), Date.now());
+  const requiredSignIn = getRequiredTeamSignIn(error);
+  const isSignInRequired = requiredSignIn !== null;
   const isAuthError =
     error instanceof AuthenticationError ||
     (CombinedGraphQLErrors.is(error) &&
@@ -102,14 +72,12 @@ function RootErrorBoundary() {
       console.error(error);
     }
 
-    if (isSAMLRequired) {
+    if (isSignInRequired) {
       return;
     }
 
     if (shouldReload) {
-      const url = new URL(window.location.href);
-      url.searchParams.set("reload", String(Date.now()));
-      window.location.replace(url);
+      window.location.replace(getReloadURL(window.location.href, Date.now()));
       return;
     }
 
@@ -120,7 +88,7 @@ function RootErrorBoundary() {
     }
 
     Sentry.captureException(error, { level: "fatal" });
-  }, [error, shouldReload, isSAMLRequired, isAuthError]);
+  }, [error, shouldReload, isSignInRequired, isAuthError]);
 
   if (shouldReload) {
     return null;
@@ -131,8 +99,14 @@ function RootErrorBoundary() {
     return null;
   }
 
-  if (isSAMLRequired) {
-    return <RequireSAMLLogin />;
+  if (requiredSignIn) {
+    return (
+      <RequireTeamSignIn
+        authMethod={requiredSignIn.authMethod}
+        teamSlug={requiredSignIn.teamSlug}
+        redirect={window.location.pathname}
+      />
+    );
   }
 
   return <ErrorPage />;
@@ -165,7 +139,10 @@ export const router: ReturnType<typeof createBrowserRouter> =
           ErrorBoundary: RootErrorBoundary,
           path: `/auth/:provider/callback`,
           HydrateFallback,
-          lazy: () => import("./pages/AuthCallback"),
+          lazy: () =>
+            config.auth.gatewayManaged
+              ? import("./pages/GatewayAuthCallback")
+              : import("./pages/AuthCallback"),
         },
         {
           ErrorBoundary: RootErrorBoundary,
@@ -195,11 +172,13 @@ export const router: ReturnType<typeof createBrowserRouter> =
         {
           path: "/:accountSlug/:projectName/builds/:buildNumber",
           HydrateFallback,
+          handle: responsiveRouteHandle,
           lazy: () => import("./pages/Build"),
         },
         {
           path: "/:accountSlug/:projectName/builds/:buildNumber/:diffId",
           HydrateFallback,
+          handle: responsiveRouteHandle,
           lazy: () => import("./pages/Build"),
         },
         {
@@ -241,8 +220,7 @@ export const router: ReturnType<typeof createBrowserRouter> =
         },
         {
           path: "/",
-          // Every page of the app layout is laid out for phones. The build page
-          // is not one of them: it keeps the desktop width, outside the layout.
+          // Every page of the app layout is laid out for phones.
           handle: responsiveRouteHandle,
           element: (
             <Layout>
@@ -309,9 +287,19 @@ export const router: ReturnType<typeof createBrowserRouter> =
                   lazy: () => import("./pages/Staff/Teams"),
                 },
                 {
+                  path: "teams/:teamSlug",
+                  HydrateFallback,
+                  lazy: () => import("./pages/Staff/Team"),
+                },
+                {
                   path: "trials",
                   HydrateFallback,
                   lazy: () => import("./pages/Staff/Trials"),
+                },
+                {
+                  path: "enterprise",
+                  HydrateFallback,
+                  lazy: () => import("./pages/Staff/Enterprise"),
                 },
                 {
                   path: "cancellations",

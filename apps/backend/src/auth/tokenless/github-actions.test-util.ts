@@ -1,10 +1,10 @@
 import { http, HttpResponse } from "msw";
-import { HttpNetworkFrame } from "msw/experimental";
 import { setupServer } from "msw/node";
 import { afterAll, afterEach, beforeAll } from "vitest";
 
 import type { Project } from "@/database/models";
 import { factory } from "@/database/testing";
+import { failUnhandledExceptLoopback } from "@/web/test-util";
 
 export const commitSha = "b6bf264029c03888b7fb7e6db7386f3b245b77b0";
 export const branch = "main";
@@ -17,18 +17,7 @@ const githubServer = setupServer();
  */
 export function setupGithubServer() {
   beforeAll(() => {
-    githubServer.listen({
-      onUnhandledFrame: ({ frame, defaults }) => {
-        // Supertest reaches the app under test through the loopback interface.
-        if (
-          frame instanceof HttpNetworkFrame &&
-          new URL(frame.data.request.url).hostname === "127.0.0.1"
-        ) {
-          return;
-        }
-        defaults.error();
-      },
-    });
+    githubServer.listen({ onUnhandledFrame: failUnhandledExceptLoopback });
   });
 
   afterEach(() => {
@@ -75,6 +64,68 @@ export function stubWorkflowRuns(runs: Record<number, Partial<WorkflowRun>>) {
     ),
   );
   return lookups;
+}
+
+type WorkflowJob = {
+  name: string;
+  conclusion: string | null;
+  started_at: string;
+};
+
+/**
+ * Answer the lookups of attempt `attempt` of run `runId`: when it started and
+ * the jobs it lists, or the status GitHub fails with.
+ */
+export function stubWorkflowRunAttempt(
+  runId: number,
+  attempt: number,
+  answer: { startedAt: string; jobs: WorkflowJob[] } | { status: number },
+) {
+  const url = `https://api.github.com/repos/:owner/:repo/actions/runs/${runId}/attempts/${attempt}`;
+  const fail = (status: number) =>
+    HttpResponse.json({ message: "Server Error" }, { status });
+  githubServer.use(
+    http.get(url, () =>
+      "status" in answer
+        ? fail(answer.status)
+        : HttpResponse.json({ run_started_at: answer.startedAt }),
+    ),
+    http.get(`${url}/jobs`, () =>
+      "status" in answer
+        ? fail(answer.status)
+        : HttpResponse.json({
+            total_count: answer.jobs.length,
+            jobs: answer.jobs,
+          }),
+    ),
+  );
+}
+
+/**
+ * Answer the lookups of a pull request of `argos-ci/argos`: GitHub reports
+ * `head` as its head, and `parents` as the parents of its test merge commit.
+ */
+export function stubPullRequest(input: {
+  number: number;
+  head: string;
+  mergeCommit: string;
+  parents: string[];
+}) {
+  githubServer.use(
+    http.get(
+      `https://api.github.com/repos/argos-ci/argos/pulls/${input.number}`,
+      () =>
+        HttpResponse.json({ number: input.number, head: { sha: input.head } }),
+    ),
+    http.get(
+      `https://api.github.com/repos/argos-ci/argos/commits/${input.mergeCommit}`,
+      () =>
+        HttpResponse.json({
+          sha: input.mergeCommit,
+          parents: input.parents.map((sha) => ({ sha })),
+        }),
+    ),
+  );
 }
 
 export function createTokenlessBearer(authData: {

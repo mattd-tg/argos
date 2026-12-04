@@ -1,38 +1,61 @@
 import { ADD_ONS } from "@argos/schemas/add-ons";
+import { checkHasSubscriptionStatus } from "@argos/schemas/subscription-status";
+import { addDays } from "@argos/util/date";
 import { invariant } from "@argos/util/invariant";
+import { captureException } from "@sentry/node";
 import gqlTag from "graphql-tag";
 
+import config from "@/config";
 import {
   Account,
-  StaffTeamContact,
+  Plan,
+  StripeInvoice,
   Subscription,
-  type StripeInvoice,
+  TeamUser,
+  UserEmail,
 } from "@/database/models";
 import type { AccountSubscriptionStatus } from "@/database/models/Account";
+import { getStaffEnterprise } from "@/database/services/enterprise-offer";
+import {
+  getInvoicedAmount,
+  getPeriodAmount,
+} from "@/database/services/period-amount";
 import {
   getAccountBillings,
-  getEstimatedPeriodAmount,
   type AccountBilling,
 } from "@/database/services/period-usage";
 import { getStaffCancellations } from "@/database/services/staff-cancellations";
+import { getStaffTrialSubscriber } from "@/database/services/staff-trial";
+import {
+  logTeamOutreach,
+  markTeamOutreach,
+  unmarkTeamOutreach,
+} from "@/database/services/team-outreach";
+import { formatDiscordLink, notifyDiscord } from "@/discord";
+import {
+  createStripeTrialSubscription,
+  extendStripeTrial,
+  getCustomerIdFromUserAccount,
+} from "@/stripe";
 import {
   getStaffRevenue,
-  getInvoiceRevenue,
   getStaffRevenueMonthTeams,
   MAX_MONTHS,
   MirrorCoverageError,
 } from "@/stripe/revenue";
 
-import type {
-  IAccountSubscriptionStatus,
-  IPlanInterval,
-  IResolvers,
-  IStaffTeamOrderBy,
+import {
+  ICurrency,
+  type IAccountSubscriptionStatus,
+  type IPlanInterval,
+  type IResolvers,
+  type IStaffTeamOrderBy,
 } from "../__generated__/resolver-types";
 import type { Context } from "../context";
 import type { AccountActivation } from "../loaders";
 import { badUserInput, forbidden, notFound, unauthenticated } from "../util";
 import { paginateResult } from "./PageInfo";
+import { teamMemberResolvers } from "./Team";
 
 /** Every staff entry point opens with this — the check lives in one place. */
 function assertStaff(ctx: Context): asserts ctx is Context & {
@@ -72,8 +95,80 @@ const { gql } = gqlTag;
  */
 const MAX_TRIAL_PIPELINE_DAYS = 365;
 
+/** How the staff team page lists members: owners first. */
+const LEVEL_ORDER: Record<TeamUser["userLevel"], number> = {
+  owner: 0,
+  billing: 1,
+  member: 2,
+  contributor: 3,
+};
+
 /** Upper bound on the cancellations window, which reads the invoice mirror. */
 const MAX_CANCELLATIONS_DAYS = 365;
+
+/**
+ * How far out staff may set a trial's end, counted from today whether the
+ * trial is started or extended. Stripe's own bound is 730 days.
+ */
+const MAX_STAFF_TRIAL_DAYS = 365;
+
+/** The end of a running trial, null when the subscription is not one. */
+function getRunningTrialEnd(subscription: Subscription | null): Date | null {
+  if (subscription?.status !== "trialing" || !subscription.trialEndDate) {
+    return null;
+  }
+  return new Date(subscription.trialEndDate);
+}
+
+/**
+ * Refuse days a staff trial cannot be given: none at all, or so many that the
+ * trial would end past `MAX_STAFF_TRIAL_DAYS` from today.
+ */
+function assertStaffTrialDays(args: { from: Date; days: number }) {
+  const { from, days } = args;
+  if (days < 1) {
+    throw badUserInput("Add at least one day.", { field: "days" });
+  }
+  if (addDays(from, days) > addDays(new Date(), MAX_STAFF_TRIAL_DAYS)) {
+    throw badUserInput(
+      `A trial can end at most ${MAX_STAFF_TRIAL_DAYS} days from today.`,
+      { field: "days" },
+    );
+  }
+}
+
+/** The team a staff trial mutation acts on. */
+async function getStaffTrialTeamAccount(
+  teamAccountId: string,
+): Promise<Account> {
+  const teamAccount = await Account.query()
+    .findById(teamAccountId)
+    .throwIfNotFound();
+  if (!teamAccount.teamId) {
+    throw badUserInput("Account is not a team.");
+  }
+  return teamAccount;
+}
+
+/**
+ * Tell Discord, where every other subscription event of the team lands, that
+ * staff changed its trial — Stripe's own events do not say who did it.
+ */
+async function notifyStaffTrial(args: {
+  teamAccount: Account;
+  staffEmail: string | null;
+  action: string;
+}) {
+  const { teamAccount, staffEmail, action } = args;
+  const teamUrl = new URL(`/${teamAccount.slug}`, config.get("server.url"))
+    .href;
+  const team = formatDiscordLink(teamAccount.displayName, teamUrl);
+  await notifyDiscord({
+    content: `${action} for ${team} by staff (${staffEmail ?? "unknown email"})`,
+  }).catch((error) => {
+    captureException(error);
+  });
+}
 
 /**
  * Upper bound on a directory page.
@@ -113,60 +208,6 @@ const AMOUNT_ORDERINGS: Partial<
   CURRENT_PERIOD_ASC: { period: "current", desc: false },
   CURRENT_PERIOD_DESC: { period: "current", desc: true },
 };
-
-/**
- * What a team billed over one period, or null when it billed nothing.
- *
- * The flat price is taken in the period's own unit, exactly as the column that
- * displays it does — a yearly subscription's period is a year. This exists so
- * the ordering and the figure on screen come out of one rule; a team ordered
- * above another has to read higher than it too.
- *
- * A closed period reads the invoice it closed on when the mirror holds one:
- * that is what was billed, add-ons and all, where the sum below is only an
- * estimate of it.
- */
-function getPeriodAmount(
-  billing: AccountBilling,
-  period: "previous" | "current",
-): number | null {
-  const { periodUsage, plan } = billing;
-
-  if (!periodUsage || !plan) {
-    return null;
-  }
-
-  const billed =
-    period === "previous"
-      ? periodUsage.billingPeriods.find((item) => item.closed)
-      : periodUsage.billingPeriods.find((item) => !item.closed);
-
-  if (!billed) {
-    return null;
-  }
-
-  return (
-    getInvoicedAmount(billed) ??
-    getEstimatedPeriodAmount({
-      // Null when Stripe was never asked for the amount. Ordered as nothing
-      // rather than guessed at: the guess belongs to the display, which says it
-      // is one.
-      flatPrice: billing.flatPrice ?? 0,
-      addOns: billing.addOns,
-      period: billed,
-    })
-  );
-}
-
-/**
- * What Stripe invoiced for a period, before tax and net of credit notes, as the
- * revenue page counts it. Null when no invoice of it is mirrored.
- */
-function getInvoicedAmount(period: {
-  invoice: StripeInvoice | null;
-}): number | null {
-  return period.invoice ? getInvoiceRevenue(period.invoice).amount : null;
-}
 
 /**
  * Narrow a batch of teams to an interval and a subscription state, then order
@@ -258,11 +299,26 @@ export const typeDefs = gql`
     signupSourceDetail: String
   }
 
+  "A member of a team, with what staff reads to tell who is active."
+  type TeamStaffMember {
+    id: ID!
+    user: User!
+    level: TeamUserLevel!
+    "When the user joined the team."
+    joinedAt: DateTime!
+    """
+    When the user last used the web app, to within ten minutes. Null when they
+    have not signed in since sessions were introduced, in June 2026.
+    """
+    lastSeenAt: DateTime
+  }
+
   "Trace of a staff member reaching out to a team."
   type TeamStaffContact {
     id: ID!
     date: DateTime!
-    user: User!
+    "The staff member who reached out. Null once their account is deleted."
+    user: User
   }
 
   """
@@ -299,7 +355,7 @@ export const typeDefs = gql`
     cancellationComment: String
     """
     What one month of the subscription was worth, in euros, read off its last
-    cycle bill: a yearly bill counts a twelfth. Null when it never billed a
+    paid cycle bill: a yearly bill counts a twelfth. Null when it never paid a
     cycle, which is a trial canceled before it converted.
     """
     monthlyRevenue: Float
@@ -309,10 +365,122 @@ export const typeDefs = gql`
     """
     lifetimeRevenue: Float
     """
+    Its last cycle bill, in euros tax excluded, when that one was never paid:
+    usually the failed payment that ended it. Null when it was paid, and on
+    GitHub, which shares no invoices.
+    """
+    unpaidBill: Float
+    """
     When a staff member wrote to the team about the cancellation, null if
     nobody did.
     """
     staffContactedAt: DateTime
+  }
+
+  """
+  A team on Pro at list prices whose running or previous billing period came
+  to $1,500 or more before tax: one the Billing page offers an Enterprise
+  plan to, as the staff Enterprise page lists it.
+  """
+  type StaffEnterpriseOffer {
+    "The id of the team's Pro subscription."
+    id: ID!
+    team: Team!
+    "The currency the amounts below are in."
+    currency: Currency!
+    """
+    What the running billing period comes to so far, before tax: the plan,
+    its add-ons and the overage counted until now. Null when it has nothing to
+    price, as during a trial.
+    """
+    currentPeriodAmount: Float
+    """
+    What the previous billing period came to, before tax: its mirrored invoice
+    when there is one, the estimate otherwise. Null when the team was not
+    billed for it.
+    """
+    previousPeriodAmount: Float
+    """
+    When a staff member emailed the team the Enterprise offer, null if nobody
+    did.
+    """
+    staffContactedAt: DateTime
+  }
+
+  """
+  A team on an Enterprise plan, as the staff Enterprise page lists it: the
+  contract it is billed on, and how far its running billing period went.
+  """
+  type StaffEnterpriseContract {
+    "The id of the team's Enterprise subscription."
+    id: ID!
+    team: Team!
+    plan: Plan!
+    "The currency the amounts below are in."
+    currency: Currency!
+    """
+    What the contract costs per billing period, a month or a year, before tax,
+    as Stripe states it. Null when Stripe has nothing to state.
+    """
+    amount: Float
+    "Screenshots included per billing period. Null when the plan sets none."
+    includedScreenshots: Int
+    "When the running billing period opened. Null when it is not billed yet."
+    periodStart: DateTime
+    """
+    When the running billing period ends, which is when a yearly contract
+    renews. Null when it is not billed yet.
+    """
+    periodEnd: DateTime
+    """
+    When the subscription is set to end: the contract does not renew then.
+    Null while it renews.
+    """
+    endDate: DateTime
+    """
+    Screenshots used since the running billing period opened. Null when the
+    plan is not billed by usage.
+    """
+    periodScreenshots: Int
+    """
+    What the previous billing period came to, before tax: its mirrored invoice
+    when there is one, the estimate otherwise. Null when the team was not
+    billed for it.
+    """
+    previousPeriodAmount: Float
+    """
+    When a staff member last emailed the team about renewing, during the
+    running period. Null if nobody did yet this term.
+    """
+    renewalEmailedAt: DateTime
+  }
+
+  """
+  A team staff granted the Enterprise trial plan, as the staff Enterprise page
+  lists it. A granted plan's period is the calendar month.
+  """
+  type StaffEnterpriseTrial {
+    "The id of the team account."
+    id: ID!
+    team: Team!
+    "Screenshots the trial plan includes per month."
+    includedScreenshots: Int!
+    "The first day of the running month."
+    periodStart: DateTime!
+    "The first day of the next month."
+    periodEnd: DateTime!
+    "Screenshots used since the running month opened."
+    periodScreenshots: Int!
+  }
+
+  "What the staff Enterprise page lists."
+  type StaffEnterprise {
+    "Teams on an Enterprise plan, monthly and yearly."
+    contracts: [StaffEnterpriseContract!]!
+    "Pro teams the Billing page offers an Enterprise plan to."
+    candidates: [StaffEnterpriseOffer!]!
+    "Teams on the Enterprise trial plan."
+    trials: [StaffEnterpriseTrial!]!
   }
 
   "One billing period of a team, priced from the usage it accumulated."
@@ -329,8 +497,8 @@ export const typeDefs = gql`
     "False while the period is still accumulating usage."
     closed: Boolean!
     """
-    Screenshots consumed over the period — Storybook ones included, and the
-    units standalone media uploads are billed as. So it runs above the sum of
+    Screenshots consumed over the period (Storybook ones included, and the
+    units standalone media uploads are billed as). So it runs above the sum of
     the period's buckets on a project that records video.
     """
     screenshotsCount: Int!
@@ -363,7 +531,7 @@ export const typeDefs = gql`
     Screenshots consumed since the current period opened, billed or not.
 
     Apart from \`billingPeriods\` because it answers a different question: that
-    list is what Stripe invoices, so it is empty on a trial — and a trial is
+    list is what Stripe invoices, so it is empty on a trial, and a trial is
     precisely when what a team consumes is worth watching.
     """
     currentPeriodScreenshotsCount: Int!
@@ -391,11 +559,13 @@ export const typeDefs = gql`
     "When the team got its first build compared to a baseline"
     firstComparisonAt: DateTime
     owners: [TeamStaffOwner!]!
+    "Every member of the team, owners first, then by the date they joined."
+    members: [TeamStaffMember!]!
     "When a staff member reached out to the team, null if never"
     contact: TeamStaffContact
     """
     The plan the team is on, granted plans included. Null when it has no
-    subscription at all — which is most of a trial pipeline.
+    subscription at all, which is most of a trial pipeline.
     """
     plan: Plan
     """
@@ -419,6 +589,13 @@ export const typeDefs = gql`
     includedScreenshots: Int
     "Billing usage. Null when the team is not on a usage-based plan."
     periodUsage: TeamStaffPeriodUsage
+    """
+    When the running trial ends. Null when the team is not on a trial.
+
+    A query per team, so meant to be read for one team rather than across the
+    directory.
+    """
+    trialEndsAt: DateTime
   }
 
   extend type Team {
@@ -434,6 +611,27 @@ export const typeDefs = gql`
   input SetStaffCancellationContactInput {
     subscriptionId: ID!
     contacted: Boolean!
+  }
+
+  input SetStaffEnterpriseOfferContactInput {
+    subscriptionId: ID!
+    contacted: Boolean!
+  }
+
+  input LogStaffEnterpriseRenewalEmailInput {
+    subscriptionId: ID!
+  }
+
+  input StartStaffTrialInput {
+    teamAccountId: ID!
+    "How long the trial lasts, in days."
+    days: Int!
+  }
+
+  input ExtendStaffTrialInput {
+    teamAccountId: ID!
+    "Days added to the end of the running trial."
+    days: Int!
   }
 
   "How the team directory can be ordered."
@@ -459,47 +657,55 @@ export const typeDefs = gql`
     teamsCount: Int!
     """
     The part of \`revenue\` invoiced in a currency other than euros, converted
-    at the page's fixed rate.
-
-    Stripe states each invoice in the currency it was raised in; dollars are
-    brought into euros at a fixed rate rather than the day's, and this says how
-    much of the figure rests on that conversion.
+    at the rate Stripe settled it at: the invoice's own payments, or the
+    nearest ones in its currency for an invoice paid out of band or not yet.
     """
     foreignRevenue: Float!
+    """
+    The part of \`foreignRevenue\` converted at the fixed rate instead
+    (\`StaffRevenue.fixedEurPerUsd\`), no payment Stripe settled telling one.
+    """
+    fixedRateRevenue: Float!
   }
 
   """
   What Argos invoiced over one calendar month.
 
-  Read from the Stripe invoices themselves rather than recomputed from usage, so
-  the amounts carry what Stripe actually charged — negotiated prices, coupons,
-  credit notes — instead of a second pricing engine of ours that would have to
-  agree with the first. Amounts exclude tax, are net of credit notes, and are
-  stated in euros, dollars converted at a fixed rate.
+  Read from the Stripe invoices themselves, line by line, rather than
+  recomputed from usage, so the amounts carry what Stripe actually charged
+  (negotiated prices, coupons, credit notes) instead of a second pricing engine
+  of ours that would have to agree with the first. Amounts exclude tax, are net
+  of discounts and credit notes, and are stated in euros, converted at the rate
+  Stripe settled each invoice at.
   """
   type StaffRevenueMonth {
-    "The first instant of the month, in UTC — what names it on screen."
+    "The first instant of the month, in UTC: what names it on screen."
     month: DateTime!
-    "The three splits below, added up."
+    "The four splits below, added up."
     revenue: Float!
     """
-    What teams billed by the month were invoiced that month. The teams behind
-    it are read one month at a time, by \`staffRevenueMonthTeams\`.
+    The monthly prices invoiced that month, plus the one-offs of teams not
+    billed by the year. The teams behind it are read one month at a time, by
+    \`staffRevenueMonthTeams\`.
     """
     monthlyPlans: StaffRevenueSplit!
     """
-    What the annual contracts contributed to the month: their invoices
-    amortized, day by day, over the stretch each one pays for — the monthly
+    What the annual contracts contributed to the month: their yearly plans
+    amortized, day by day, over the stretch each one pays for: the monthly
     equivalent of the annual book. A renewal weighs on the twelve months it
-    covers, an upsell on the stretch it was sold for, and a month's figure
-    never moves once written.
+    covers, and an upsell on the whole contract year it was sold for.
     """
     yearlyPlans: StaffRevenueSplit!
+    """
+    What the annual contracts were invoiced that month for the usage their
+    year ran past its quota: the yearly metered prices, billed at the renewal.
+    """
+    annualOverage: StaffRevenueSplit!
     """
     What GitHub Marketplace brought in over the month: the subscriptions
     running then, at their plans' list prices, each earning the share of the
     month it was subscribed for. Billed by GitHub rather than invoiced by
-    Argos, and counted in \`revenue\` like the two above it — the figure states
+    Argos, and counted in \`revenue\` like the ones above it. The figure states
     what the month was worth, whoever raised the bill.
     """
     githubPlans: StaffRevenueSplit!
@@ -531,7 +737,7 @@ export const typeDefs = gql`
     stripeCustomerId: String!
     "What the invoices add up to, in \`currency\`."
     amount: Float!
-    "The currency the team is invoiced in — null when a month mixes several."
+    "The currency the team is invoiced in. Null when a month mixes several."
     currency: String
     "In euros, like the split it sums into."
     revenue: Float!
@@ -542,7 +748,7 @@ export const typeDefs = gql`
     """
     screenshotsCount: Int!
     """
-    What the plan itself costs over a period, before any usage — null when the
+    What the plan itself costs over a period, before any usage. Null when the
     subscription carries no amount, or when the team is no longer billed.
 
     This and the two below describe the subscription as it stands today, not as
@@ -562,7 +768,7 @@ export const typeDefs = gql`
     null on every line read from a real invoice.
 
     Such a line is an estimate read off the usage so far, and it is left out of
-    the month's own figures — they report what was invoiced.
+    the month's own figures: they report what was invoiced.
     """
     estimatedAt: DateTime
   }
@@ -571,13 +777,16 @@ export const typeDefs = gql`
   type StaffContractInvoice {
     "Net of tax and credit notes, in the currency it was raised in."
     amount: Float!
-    "The currency it was raised in — the contract's total converts it."
+    "The currency it was raised in. The contract's total converts it."
     currency: String!
     "True while it is raised but not yet cleared."
     awaitingPayment: Boolean!
-    "When it was raised."
+    "When it took effect."
     invoicedAt: DateTime!
-    "The stretch its money pays for, after the next bill clipped it."
+    """
+    The stretch its contract lines pay for: the contract year it was sold
+    for, for an upsell raised during it.
+    """
     coveredFrom: DateTime!
     coveredUntil: DateTime!
   }
@@ -588,7 +797,7 @@ export const typeDefs = gql`
 
   The term rather than the month: a yearly quota resets once a year, so what
   says whether a contract is about to be re-priced is the whole year against
-  the whole quota — the question a renewal is negotiated on.
+  the whole quota: the question a renewal is negotiated on.
   """
   type StaffContractUsage {
     "The term the figures below are read over, and the day it renews on."
@@ -601,20 +810,11 @@ export const typeDefs = gql`
     "What the overage run up so far comes to, in euros."
     additionalCost: Float!
     """
-    That same overage in the currency Stripe prices it in — what the contract's
+    That same overage in the currency Stripe prices it in: what the contract's
     own column adds it to, where the euro figure above is what the page's
     monthly rate is built from.
     """
     additionalPrice: StaffRevenuePrice!
-    """
-    That same overage averaged over the months of the term that have gone by,
-    in euros — what a month of the contract's usage has been worth.
-
-    A mean rather than the month's own: the quota is crossed once somewhere in
-    the year and every month after it bills, so a term two months in reads
-    high and one eleven months in reads low.
-    """
-    monthlyAdditionalCost: Float!
     "Where the count lands by the renewal, at the rate the term has run at."
     projectedScreenshotsCount: Int!
     "What that projected overage would come to, in euros."
@@ -623,9 +823,9 @@ export const typeDefs = gql`
 
   """
   One annual contract in force, and the invoices its rate is read from: the
-  latest annual bill plus whatever was sold on top of it since.
+  term's annual bill plus whatever was sold on top of it since.
 
-  Listed so the yearly figure can be audited contract by contract — including
+  Listed so the yearly figure can be audited contract by contract, including
   the contracts that contributed nothing, which the total alone would hide.
   """
   type StaffYearlyContract {
@@ -637,22 +837,25 @@ export const typeDefs = gql`
     stripeCustomerId: String!
     """
     The invoices below added up, in euros. Null when the team is billed yearly
-    but no invoice of its contract could be found — an anomaly worth seeing
+    but no invoice of its contract could be found, an anomaly worth seeing
     rather than hiding.
     """
     amount: Float
-    "What the contract contributes to the running month, in euros."
+    """
+    What the contract is worth per month, in euros: each invoice over the
+    calendar months it covers, so a year's term is its total over twelve.
+    """
     monthlyRevenue: Float!
     "The invoices the contract is worth, newest first."
     invoices: [StaffContractInvoice!]!
     """
-    True when any invoice found is still awaiting payment — the unpaid
+    True when any invoice found is still awaiting payment. The unpaid
     renewal beside a settled upsell is exactly the one worth watching.
     Counted all the same: a contract invoice raised is money on its way.
     """
     awaitingPayment: Boolean!
     """
-    What the team's running term has consumed, and where it lands — null when
+    What the team's running term has consumed, and where it lands. Null when
     no yearly subscription of the team's can be read for it: one no longer
     billed, one on a plan nothing is metered against, or a contract invoiced
     by hand with no subscription behind it.
@@ -669,18 +872,20 @@ export const typeDefs = gql`
   figures, each carried to the end of the month rather than stopped at today.
   """
   type StaffRevenueProjection {
-    "The three below, added up."
+    "The four below, added up."
     revenue: Float!
     "Invoiced so far, plus the bills the cycles have not raised yet."
     monthlyPlans: Float!
     "A whole month of the contracts, not the share of it that has gone by."
     yearlyPlans: Float!
+    "The overage the renewals invoiced so far: nothing of it is projected."
+    annualOverage: Float!
     "A whole month of Marketplace, on the same basis."
     githubPlans: Float!
     """
     The part of \`monthlyPlans\` no invoice exists for: what the subscriptions
     still to be billed have run up so far, which is a floor rather than a
-    forecast — their usage keeps accruing until the cycle closes.
+    forecast: their usage keeps accruing until the cycle closes.
     """
     estimated: Float!
   }
@@ -693,6 +898,11 @@ export const typeDefs = gql`
     yearlyContracts: [StaffYearlyContract!]!
     "Where the running month is heading, beside what it has billed."
     projection: StaffRevenueProjection!
+    """
+    Euros per dollar where no rate Stripe settled can be read: the one fixed
+    rate the figures can rest on, named so the page can say so.
+    """
+    fixedEurPerUsd: Float!
   }
 
   type StaffTeamConnection implements Connection {
@@ -711,8 +921,8 @@ export const typeDefs = gql`
     screenshot the year produced.
 
     They sum to that month's \`monthlyPlans\`, except on the running month,
-    which also carries the bills its cycles have not raised yet — marked by
-    \`estimatedAt\`, and in no figure the month reports.
+    which also carries the bills its cycles have not raised yet (marked by
+    \`estimatedAt\`, and in no figure the month reports).
     """
     staffRevenueMonthTeams(
       "Any instant of the month; the month it falls in is what is read."
@@ -729,7 +939,11 @@ export const typeDefs = gql`
     staffTeams(
       after: Int! = 0
       first: Int! = 100
-      "Matches a team's name or slug, case-insensitively."
+      """
+      Matches a team's name or slug, case-insensitively, or its exact Stripe
+      customer or subscription ID. A search containing \`@\` also matches the
+      email addresses of the team's members.
+      """
       search: String
       "Keeps only teams billed on that interval. Teams with no plan are dropped."
       interval: PlanInterval
@@ -749,12 +963,17 @@ export const typeDefs = gql`
     """
     staffCancellations(days: Int! = 90): [StaffCancellation!]!
     """
+    The teams on an Enterprise plan, and the Pro teams the Billing page offers
+    one to, for staff to follow and email by hand (staff only).
+    """
+    staffEnterprise: StaffEnterprise!
+    """
     What Argos invoiced over the last \`months\` calendar months, oldest first
     and the running one last, with the annual contracts the yearly rate is
     made of (staff only).
 
     Read from the \`stripe_invoices\` mirror, which the Stripe webhooks keep
-    current and a reconciliation sweep backs up — a window the mirror was
+    current and a reconciliation sweep backs up. A window the mirror was
     never backfilled for is refused rather than reported as zeros. The staff
     revenue page is the only consumer today.
     """
@@ -771,8 +990,35 @@ export const typeDefs = gql`
     setStaffCancellationContact(
       input: SetStaffCancellationContactInput!
     ): StaffCancellation!
+    """
+    Record or clear that a staff member emailed a team the Enterprise offer
+    (staff only)
+    """
+    setStaffEnterpriseOfferContact(
+      input: SetStaffEnterpriseOfferContactInput!
+    ): StaffEnterpriseOffer!
+    """
+    Record that a staff member emailed a team on an Enterprise plan about
+    renewing its contract (staff only)
+    """
+    logStaffEnterpriseRenewalEmail(
+      input: LogStaffEnterpriseRenewalEmailInput!
+    ): StaffEnterpriseContract!
+    """
+    Put a team that holds no subscription back on a trial of the Pro plan, in
+    the name of one of its owners (staff only). Like any trial, it is canceled
+    at the end unless a payment method was added.
+    """
+    startStaffTrial(input: StartStaffTrialInput!): Team!
+    "Push back the end of a team's running trial (staff only)."
+    extendStaffTrial(input: ExtendStaffTrialInput!): Team!
   }
 `;
+
+/** The billing period still running, or undefined while none is billed. */
+function getRunningPeriod(billing: AccountBilling) {
+  return billing.periodUsage?.billingPeriods.find((period) => !period.closed);
+}
 
 export const resolvers: IResolvers = {
   Team: {
@@ -795,9 +1041,22 @@ export const resolvers: IResolvers = {
       invariant(account.teamId, "not a team account");
       return ctx.loaders.TeamOwnersByTeamId.load(account.teamId);
     },
+    members: async (account, _args, ctx) => {
+      invariant(account.teamId, "not a team account");
+      const members = await ctx.loaders.TeamMembersByTeamId.load(
+        account.teamId,
+      );
+      return members.toSorted(
+        (left, right) =>
+          LEVEL_ORDER[left.userLevel] - LEVEL_ORDER[right.userLevel] ||
+          new Date(left.createdAt).getTime() -
+            new Date(right.createdAt).getTime() ||
+          Number(left.id) - Number(right.id),
+      );
+    },
     contact: async (account, _args, ctx) => {
       invariant(account.teamId, "not a team account");
-      return ctx.loaders.StaffTeamContactByTeamId.load(account.teamId);
+      return ctx.loaders.TrialOutreachByTeamId.load(account.teamId);
     },
     plan: async (account, _args, ctx) => {
       const billing = await ctx.loaders.AccountBillingByAccountId.load(
@@ -831,6 +1090,18 @@ export const resolvers: IResolvers = {
         await ctx.loaders.AccountBillingByAccountId.load(account.id);
       return usage ? account : null;
     },
+    trialEndsAt: async (account) => {
+      const subscription = await account
+        .$getSubscriptionManager()
+        .getActiveSubscription();
+      return getRunningTrialEnd(subscription);
+    },
+  },
+  TeamStaffMember: {
+    ...teamMemberResolvers,
+    joinedAt: (teamUser) => new Date(teamUser.createdAt),
+    lastSeenAt: (teamUser, _args, ctx) =>
+      ctx.loaders.UserLastSeenAtByUserId.load(teamUser.userId),
   },
   TeamStaffPeriodUsage: {
     currentPeriodScreenshotsCount: async (account, _args, ctx) => {
@@ -866,7 +1137,95 @@ export const resolvers: IResolvers = {
       return totals.count;
     },
   },
+  StaffEnterpriseOffer: {
+    team: async (subscription, _args, ctx) => {
+      const account = await ctx.loaders.Account.load(subscription.accountId);
+      invariant(account, "subscription account not found");
+      return account;
+    },
+    currency: (subscription) =>
+      subscription.currency === "eur" ? ICurrency.Eur : ICurrency.Usd,
+    currentPeriodAmount: async (subscription, _args, ctx) => {
+      const billing = await ctx.loaders.AccountBillingByAccountId.load(
+        subscription.accountId,
+      );
+      return getPeriodAmount(billing, "current");
+    },
+    previousPeriodAmount: async (subscription, _args, ctx) => {
+      const billing = await ctx.loaders.AccountBillingByAccountId.load(
+        subscription.accountId,
+      );
+      return getPeriodAmount(billing, "previous");
+    },
+    staffContactedAt: async (subscription, _args, ctx) => {
+      const offer = await ctx.loaders.EnterpriseOfferBySubscriptionId.load(
+        subscription.id,
+      );
+      return offer ? new Date(offer.createdAt) : null;
+    },
+  },
+  StaffEnterprise: {
+    contracts: (enterprise) => enterprise.contracts,
+    candidates: (enterprise, _args, ctx) => {
+      // Each team was priced to be listed: the amounts read that same billing
+      // instead of pricing the team a second time.
+      for (const { subscription, billing } of enterprise.candidates) {
+        ctx.loaders.AccountBillingByAccountId.prime(
+          subscription.accountId,
+          billing,
+        );
+      }
+      return enterprise.candidates.map(({ subscription }) => subscription);
+    },
+  },
+  StaffEnterpriseTrial: {
+    id: ({ account }) => account.id,
+    team: ({ account }) => account,
+    includedScreenshots: ({ plan }) => plan.includedScreenshots,
+  },
+  StaffEnterpriseContract: {
+    id: ({ subscription }) => subscription.id,
+    team: async ({ subscription }, _args, ctx) => {
+      const account = await ctx.loaders.Account.load(subscription.accountId);
+      invariant(account, "subscription account not found");
+      return account;
+    },
+    plan: ({ billing }) => {
+      invariant(billing.plan, "an Enterprise contract is on a plan");
+      return billing.plan;
+    },
+    currency: ({ subscription }) =>
+      subscription.currency === "eur" ? ICurrency.Eur : ICurrency.Usd,
+    amount: ({ subscription }) => subscription.flatPrice,
+    includedScreenshots: ({ billing }) => billing.includedScreenshots,
+    periodStart: ({ billing }) => getRunningPeriod(billing)?.from ?? null,
+    periodEnd: ({ billing }) => getRunningPeriod(billing)?.endsAt ?? null,
+    endDate: ({ subscription }) =>
+      subscription.endDate ? new Date(subscription.endDate) : null,
+    periodScreenshots: ({ billing }) =>
+      billing.periodUsage?.currentPeriodScreenshotsCount ?? null,
+    previousPeriodAmount: ({ billing }) => getPeriodAmount(billing, "previous"),
+    renewalEmailedAt: async ({ subscription, billing }, _args, ctx) => {
+      const email = await ctx.loaders.LastRenewalEmailBySubscriptionId.load(
+        subscription.id,
+      );
+      if (!email) {
+        return null;
+      }
+      // An email about the previous term's renewal is not one about this one.
+      const periodStart = getRunningPeriod(billing)?.from;
+      const emailedAt = new Date(email.createdAt);
+      return periodStart && emailedAt < periodStart ? null : emailedAt;
+    },
+  },
   StaffCancellation: {
+    staffContactedAt: async (subscription, _args, ctx) => {
+      const followUp =
+        await ctx.loaders.CancellationOutreachBySubscriptionId.load(
+          subscription.id,
+        );
+      return followUp ? new Date(followUp.createdAt) : null;
+    },
     team: async (subscription, _args, ctx) => {
       const account = await ctx.loaders.Account.load(subscription.accountId);
       invariant(account, "subscription account not found");
@@ -887,10 +1246,17 @@ export const resolvers: IResolvers = {
       const revenue = await ctx.loaders.SubscriptionRevenue.load(subscription);
       return revenue.lifetime;
     },
+    unpaidBill: async (subscription, _args, ctx) => {
+      const revenue = await ctx.loaders.SubscriptionRevenue.load(subscription);
+      return revenue.unpaidBill;
+    },
   },
   TeamStaffContact: {
     date: (contact) => new Date(contact.createdAt),
     user: async (contact, _args, ctx) => {
+      if (!contact.userId) {
+        return null;
+      }
       const account = await ctx.loaders.AccountFromRelation.load({
         userId: contact.userId,
       });
@@ -923,7 +1289,47 @@ export const resolvers: IResolvers = {
             builder.where((where) => {
               where
                 .whereRaw(`name ilike ? escape '\\'`, [pattern])
-                .orWhereRaw(`slug ilike ? escape '\\'`, [pattern]);
+                .orWhereRaw(`slug ilike ? escape '\\'`, [pattern])
+                // Stripe ids are pasted whole from the dashboard: a fragment
+                // of one would match unrelated teams.
+                .orWhere("stripeCustomerId", search)
+                .orWhereIn(
+                  "accounts.id",
+                  Subscription.query()
+                    .select("accountId")
+                    .where("stripeSubscriptionId", search)
+                    // The account keeps one customer, but a team can be
+                    // billed on another (a trial extended by another member
+                    // bills theirs): the mirrored invoices tie each customer
+                    // to the subscriptions it paid for.
+                    .orWhereIn(
+                      "stripeSubscriptionId",
+                      StripeInvoice.query()
+                        .select("stripeSubscriptionId")
+                        .where("stripeCustomerId", search),
+                    ),
+                );
+              // Members only answer a search that looks like an email, or a
+              // name search would also list every team with a member whose
+              // address contains it.
+              if (search.includes("@")) {
+                where.orWhereExists(
+                  TeamUser.query()
+                    .join("users", "users.id", "team_users.userId")
+                    .whereColumn("team_users.teamId", "accounts.teamId")
+                    .where((emails) => {
+                      emails
+                        .whereRaw(`users.email ilike ? escape '\\'`, [pattern])
+                        .orWhereExists(
+                          UserEmail.query()
+                            .whereColumn("user_emails.userId", "users.id")
+                            .whereRaw(`user_emails.email ilike ? escape '\\'`, [
+                              pattern,
+                            ]),
+                        );
+                    }),
+                );
+              }
             });
           }
         });
@@ -1052,6 +1458,10 @@ export const resolvers: IResolvers = {
 
       return getStaffCancellations(args.days);
     },
+    staffEnterprise: async (_root, _args, ctx) => {
+      assertStaff(ctx);
+      return getStaffEnterprise();
+    },
   },
   Mutation: {
     setTeamStaffContact: async (_root, args, ctx) => {
@@ -1067,20 +1477,17 @@ export const resolvers: IResolvers = {
         throw badUserInput("Account is not a team.");
       }
 
+      const action = {
+        teamId: teamAccount.teamId,
+        type: "trial" as const,
+      };
       if (args.input.contacted) {
-        // Idempotent: marking an already-contacted team keeps the original
-        // author and date rather than rewriting them.
-        await StaffTeamContact.query()
-          .insert({ teamId: teamAccount.teamId, userId: ctx.auth.user.id })
-          .onConflict("teamId")
-          .ignore();
+        await markTeamOutreach({ ...action, userId: ctx.auth.user.id });
       } else {
-        await StaffTeamContact.query()
-          .delete()
-          .where("teamId", teamAccount.teamId);
+        await unmarkTeamOutreach(action);
       }
 
-      ctx.loaders.StaffTeamContactByTeamId.clear(teamAccount.teamId);
+      ctx.loaders.TrialOutreachByTeamId.clear(teamAccount.teamId);
 
       return teamAccount;
     },
@@ -1092,27 +1499,169 @@ export const resolvers: IResolvers = {
         .withGraphFetched("account")
         .throwIfNotFound();
 
-      invariant(subscription.account, "subscription account not fetched");
-
       // The row resolves its `team` as `Team!`: a personal account there would
       // break the response against the schema.
       if (!subscription.account.teamId) {
         throw badUserInput("Subscription is not a team's.");
       }
 
+      const action = {
+        teamId: subscription.account.teamId,
+        subscriptionId: subscription.id,
+        type: "cancellation" as const,
+      };
       if (args.input.contacted) {
-        // Idempotent like the trial mark: the first date stays.
-        await Subscription.query()
-          .patch({ staffContactedAt: new Date().toISOString() })
-          .where("id", subscription.id)
-          .whereNull("staffContactedAt");
+        await markTeamOutreach({ ...action, userId: ctx.auth.user.id });
       } else {
-        await Subscription.query()
-          .patch({ staffContactedAt: null })
-          .where("id", subscription.id);
+        await unmarkTeamOutreach(action);
       }
 
-      return subscription.$query();
+      ctx.loaders.CancellationOutreachBySubscriptionId.clear(subscription.id);
+      return subscription;
+    },
+    setStaffEnterpriseOfferContact: async (_root, args, ctx) => {
+      assertStaff(ctx);
+
+      const subscription = await Subscription.query()
+        .findById(args.input.subscriptionId)
+        .withGraphFetched("[account, plan]")
+        .throwIfNotFound();
+
+      if (!subscription.account.teamId) {
+        throw badUserInput("Subscription is not a team's.");
+      }
+      // Clearing stays possible on any plan: the team may have moved since.
+      if (args.input.contacted && !Plan.checkIsProPlan(subscription.plan)) {
+        throw badUserInput("The Enterprise offer is made to Pro teams.");
+      }
+
+      const action = {
+        teamId: subscription.account.teamId,
+        subscriptionId: subscription.id,
+        type: "enterprise_offer" as const,
+      };
+      if (args.input.contacted) {
+        await markTeamOutreach({ ...action, userId: ctx.auth.user.id });
+      } else {
+        await unmarkTeamOutreach(action);
+      }
+
+      ctx.loaders.EnterpriseOfferBySubscriptionId.clear(subscription.id);
+      return subscription;
+    },
+    logStaffEnterpriseRenewalEmail: async (_root, args, ctx) => {
+      assertStaff(ctx);
+
+      const subscription = await Subscription.query()
+        .findById(args.input.subscriptionId)
+        .withGraphFetched("[account, plan]")
+        .throwIfNotFound();
+
+      if (!subscription.account.teamId) {
+        throw badUserInput("Subscription is not a team's.");
+      }
+      if (
+        !Plan.checkIsEnterprisePlan(subscription.plan) ||
+        subscription.plan.interval !== "year"
+      ) {
+        throw badUserInput("Only a yearly Enterprise contract renews.");
+      }
+
+      await logTeamOutreach({
+        teamId: subscription.account.teamId,
+        userId: ctx.auth.user.id,
+        subscriptionId: subscription.id,
+        type: "enterprise_renewal",
+      });
+
+      ctx.loaders.LastRenewalEmailBySubscriptionId.clear(subscription.id);
+      const billing = await ctx.loaders.AccountBillingByAccountId.load(
+        subscription.accountId,
+      );
+      return { subscription, billing };
+    },
+    startStaffTrial: async (_root, args, ctx) => {
+      assertStaff(ctx);
+
+      const { teamAccountId, days } = args.input;
+      assertStaffTrialDays({ from: new Date(), days });
+      const teamAccount = await getStaffTrialTeamAccount(teamAccountId);
+
+      // The rule checkout applies, so the menu that offers this and the guard
+      // that honors it agree.
+      const status = await teamAccount
+        .$getSubscriptionManager()
+        .getSubscriptionStatus();
+      if (checkHasSubscriptionStatus(status)) {
+        throw badUserInput("This team already has a subscription.");
+      }
+
+      const subscriber = await getStaffTrialSubscriber(teamAccount);
+      if (!subscriber) {
+        throw badUserInput("This team has no owner to start the trial for.");
+      }
+      invariant(subscriber.userId, "subscriber is not a user account");
+
+      // The team's own customer when it has one, so the trial lands beside its
+      // previous invoices rather than on the owner's personal customer.
+      const stripeCustomerId =
+        teamAccount.stripeCustomerId ??
+        (await getCustomerIdFromUserAccount(subscriber));
+      if (!stripeCustomerId) {
+        throw badUserInput(
+          "This team has no Stripe customer, and its owner has no email to create one.",
+        );
+      }
+      if (!teamAccount.stripeCustomerId) {
+        await teamAccount.$query().patch({ stripeCustomerId });
+      }
+
+      await createStripeTrialSubscription({
+        teamAccount,
+        subscriberId: subscriber.userId,
+        stripeCustomerId,
+        days,
+      });
+
+      await notifyStaffTrial({
+        teamAccount,
+        staffEmail: ctx.auth.user.email,
+        action: `Trial of ${days} days started`,
+      });
+
+      return teamAccount.$query();
+    },
+    extendStaffTrial: async (_root, args, ctx) => {
+      assertStaff(ctx);
+
+      const { teamAccountId, days } = args.input;
+      const teamAccount = await getStaffTrialTeamAccount(teamAccountId);
+      const subscription = await teamAccount
+        .$getSubscriptionManager()
+        .getActiveSubscription();
+      const trialEnd = getRunningTrialEnd(subscription);
+
+      if (!subscription || !trialEnd) {
+        throw badUserInput("This team is not on a trial.");
+      }
+      invariant(
+        subscription.stripeSubscriptionId,
+        "a trial is a Stripe subscription",
+      );
+      assertStaffTrialDays({ from: trialEnd, days });
+
+      await extendStripeTrial({
+        stripeSubscriptionId: subscription.stripeSubscriptionId,
+        days,
+      });
+
+      await notifyStaffTrial({
+        teamAccount,
+        staffEmail: ctx.auth.user.email,
+        action: `Trial extended by ${days} days`,
+      });
+
+      return teamAccount.$query();
     },
   },
 };

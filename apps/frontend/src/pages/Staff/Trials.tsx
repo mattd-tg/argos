@@ -22,13 +22,11 @@ import {
 } from "lucide-react";
 import { Helmet } from "react-helmet";
 
-import { AccountAvatar } from "@/containers/AccountAvatar";
 import { AuthGuard } from "@/containers/AuthGuard";
 import { PeriodSelect, usePeriodState } from "@/containers/PeriodSelect";
 import type { DocumentType } from "@/gql";
 import { graphql } from "@/gql";
 import { AccountSubscriptionStatus, SignupSource } from "@/gql/graphql";
-import { Alert, AlertText, AlertTitle } from "@/ui/Alert";
 import { LinkButton } from "@/ui/Button";
 import { Heading } from "@/ui/Heading";
 import {
@@ -39,7 +37,6 @@ import {
   PageHeaderContent,
   PageHeaderHeadline,
 } from "@/ui/Layout";
-import { Link } from "@/ui/Link";
 import { PageLoader } from "@/ui/PageLoader";
 import { SortHeader, type SortDirection } from "@/ui/SortHeader";
 import { StatTile, StatTileGroup } from "@/ui/StatTile";
@@ -50,7 +47,6 @@ import { toast } from "@/ui/Toaster";
 import { Tooltip } from "@/ui/Tooltip";
 import { getErrorMessage } from "@/util/error";
 
-import { getAccountURL } from "../Account/AccountParams";
 import {
   formatPrice,
   getFallbackMonthlyPrice,
@@ -58,7 +54,8 @@ import {
   PRO_PLAN_NAME,
   toMonthlyAmount,
 } from "./pricing";
-import { StripeCustomerLink } from "./stripe";
+import { StaffAccessRestricted } from "./StaffAccessRestricted";
+import { StaffTeamCell } from "./StaffTeamCell";
 import { getMailtoUrl, getOutreachEmail } from "./Trials.email";
 
 const TrialPipelineQuery = graphql(`
@@ -500,7 +497,7 @@ function getPlanHint(input: {
   const { staff, plan, priced } = input;
 
   if (!priced) {
-    return `On ${plan.displayName}, which Argos does not bill by usage — there is no overage of ours to put a figure on.`;
+    return `On ${plan.displayName}, which Argos does not bill by usage. There is no overage of ours to put a figure on.`;
   }
 
   if (staff.flatPrice === null) {
@@ -551,7 +548,7 @@ function EstimatedPriceCell(props: { team: PipelineTeam }) {
   if (price === null) {
     return (
       <div>
-        <span className="text-low">—</span>
+        <span className="text-low">-</span>
         {plan ? (
           <PlanMarker staff={team.staff} plan={plan} priced={false} />
         ) : null}
@@ -573,7 +570,7 @@ function EstimatedPriceCell(props: { team: PipelineTeam }) {
       <Tooltip
         content={
           period?.closed
-            ? "The plan's price, plus the overage of the last billing period that closed — a settled figure, so it does not move with the day it is read on. Read per month, whatever the subscription is billed in."
+            ? "The plan's price, plus the overage of the last billing period that closed. It is a settled figure, so it does not move with the day it is read on. Read per month, whatever the subscription is billed in."
             : "The plan's price, plus the overage accrued so far. No period has closed yet, so this is a floor. A running trial owes the plan's price only: trial usage is never billed."
         }
       >
@@ -622,6 +619,8 @@ function ContactCell(props: { team: PipelineTeam }) {
     <div className="flex items-center justify-center gap-1">
       <LinkButton
         href={mailtoUrl || undefined}
+        // Without an owner email no draft opens, so nothing is recorded.
+        disabled={!mailtoUrl}
         variant="secondary"
         size="small"
         iconOnly
@@ -705,30 +704,13 @@ function FoundViaLine(props: { owners: PipelineTeam["staff"]["owners"] }) {
 
 function PipelineRow(props: { team: PipelineTeam; index: number }) {
   const { team, index } = props;
-  const teamURL = getAccountURL({ accountSlug: team.slug });
 
   return (
     <tr className={clsx("border-b", index % 2 === 0 ? "bg-app" : "bg-subtle")}>
       <td className="p-2 text-sm">
-        <div className="flex min-w-0 items-center gap-3">
-          <AccountAvatar avatar={team.avatar} className="size-8 shrink-0" />
-          {/* `flex-1` is what pushes the Stripe link to the cell edge: this
-              wrapper takes the width the link does not, so the link lands at
-              the same offset on every row whatever the name is. */}
-          <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-center gap-3">
-              <Link href={teamURL} className="truncate font-medium">
-                {team.name || team.slug}
-              </Link>
-            </div>
-            <FoundViaLine owners={team.staff.owners} />
-          </div>
-          {/* A sibling of the name block rather than part of it, so the row's
-              `items-center` centers it against the whole cell. Nested next to
-              the name it sat on the first line, riding up whenever the team
-              had a "Found via" line under it. */}
-          <StripeCustomerLink stripeCustomerId={team.stripeCustomerId} />
-        </div>
+        <StaffTeamCell team={team}>
+          <FoundViaLine owners={team.staff.owners} />
+        </StaffTeamCell>
       </td>
       <td className="truncate p-2 text-sm">
         <Time date={team.createdAt} />
@@ -882,7 +864,7 @@ function checkIsConverted(team: PipelineTeam) {
 
 function formatShare(value: number, total: number) {
   if (total === 0) {
-    return "—";
+    return "-";
   }
   return `${Math.round((value / total) * 100)}% of ${total}`;
 }
@@ -1064,15 +1046,7 @@ function StaffTrialsList() {
       error.errors.some((error) => error.extensions?.code === "FORBIDDEN");
 
     if (isForbidden) {
-      return (
-        <Alert>
-          <AlertTitle>Access restricted</AlertTitle>
-          <AlertText>This page is only available to staff users.</AlertText>
-          <AlertText>
-            <Link href="/teams">Go to your teams</Link>
-          </AlertText>
-        </Alert>
-      );
+      return <StaffAccessRestricted />;
     }
 
     throw error;

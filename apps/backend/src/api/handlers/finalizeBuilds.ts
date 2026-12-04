@@ -1,4 +1,3 @@
-import { invariant } from "@argos/util/invariant";
 import { z } from "zod";
 import { ZodOpenApiOperationObject } from "zod-openapi";
 
@@ -7,8 +6,10 @@ import { finalizeBuild as finalizeBuildService } from "@/build/finalizeBuild";
 import { Build } from "@/database/models";
 import { transaction } from "@/database/transaction";
 
-import { assertAuthAttributes } from "../auth/project";
+import { assertAuthCanWriteBuild } from "../auth/build";
+import { resolveAuthProject } from "../auth/project";
 import { BuildSchema, serializeBuilds } from "../schema/primitives/build";
+import { TokenProjectPath } from "../schema/primitives/project";
 import {
   conflict,
   forbidden,
@@ -20,7 +21,10 @@ import {
 import { projectTokenAuth } from "../security";
 import { CreateAPIHandler } from "../util";
 
-const RequestBodySchema = z.object({ parallelNonce: z.string().min(1) });
+const RequestBodySchema = z.object({
+  parallelNonce: z.string().min(1),
+  project: TokenProjectPath,
+});
 
 const ResponseSchema = z.object({ builds: z.array(BuildSchema) });
 
@@ -30,7 +34,7 @@ export const finalizeBuildsOperation = {
   description:
     "Mark every parallel shard sharing the given `parallelNonce` as complete. Once finalized, Argos compares the aggregated screenshots and starts processing the build.",
   tags: ["Builds"],
-  security: projectTokenAuth,
+  security: projectTokenAuth(["builds:write"]),
   requestBody: {
     content: {
       "application/json": {
@@ -60,35 +64,27 @@ export const finalizeBuilds: CreateAPIHandler = ({ post }) => {
   return post("/builds/finalize", async (req, res) => {
     const auth = await req.ctx.auth();
 
-    const { parallelNonce } = req.body;
+    const { parallelNonce } = req.ctx.body;
+    const project = await resolveAuthProject(auth, req.ctx.body.project);
 
     const builds = await Build.query()
       .withGraphFetched("compareScreenshotBucket")
-      .where("builds.projectId", auth.project.id)
+      .where("builds.projectId", project.id)
       .where("builds.externalId", parallelNonce)
       .where("builds.totalBatch", -1);
 
     for (const build of builds) {
-      assertAuthAttributes(auth, {
-        sha: build.compareScreenshotBucket?.commit,
-      });
+      assertAuthCanWriteBuild(auth, build);
     }
 
     const finalized = await transaction(async (trx) => {
       return Promise.all(
         builds.map(async (build) => {
-          invariant(build.compareScreenshotBucket);
-          const willFinalize = !build.compareScreenshotBucket.complete;
-
-          await Promise.all([
-            willFinalize ? finalizeBuildService({ build, trx }) : null,
-            // If the build was marked as partial, then it was obviously an error, we unmark it.
-            build.partial
-              ? Build.query(trx).where("id", build.id).patch({ partial: false })
-              : null,
-          ]);
-
-          return willFinalize;
+          if (build.compareScreenshotBucket.complete) {
+            return false;
+          }
+          await finalizeBuildService({ build, trx });
+          return true;
         }),
       );
     });

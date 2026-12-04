@@ -10,7 +10,10 @@ import { BuildModeIndicator } from "@/containers/BuildModeIndicator";
 import { BuildStatusChip } from "@/containers/BuildStatusChip";
 import { BuildTestStatusChip } from "@/containers/BuildTestStatusChip";
 import { NavUserControl } from "@/containers/NavUserControl";
-import { PullRequestButton } from "@/containers/PullRequestButton";
+import {
+  PullRequestButton,
+  PullRequestNumberButton,
+} from "@/containers/PullRequestButton";
 import { DocumentType, graphql } from "@/gql";
 import { BuildMode } from "@/gql/graphql";
 import { getProjectURL } from "@/pages/Project/ProjectParams";
@@ -30,6 +33,7 @@ import {
 import { ReviewProgressBadge } from "../ReviewProgressBadge";
 import { createBuildReviewPrompt } from "./BuildReviewPrompt";
 import { BuildSwitcher } from "./BuildSwitcher";
+import { PullRequestStack } from "./PullRequestStack";
 
 const _BuildFragment = graphql(`
   fragment BuildHeader_Build on Build {
@@ -265,7 +269,14 @@ export const BuildHeader = memo(
         <div className="flex min-w-0 flex-1 items-center justify-end gap-2 empty:hidden">
           {build?.mergeQueue ? <BuildMergeQueueIndicator /> : null}
           {build?.pullRequest ? (
-            <PullRequestButton pullRequest={build.pullRequest} size="small" />
+            <>
+              <PullRequestStack
+                accountSlug={props.accountSlug}
+                projectName={props.projectName}
+                buildNumber={props.buildNumber}
+              />
+              <PullRequestButton pullRequest={build.pullRequest} size="small" />
+            </>
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-4">
@@ -274,6 +285,65 @@ export const BuildHeader = memo(
           )}
           <NavUserControl />
         </div>
+      </div>
+    );
+  },
+);
+
+/**
+ * The build's identity at phone width: which build, of which project. Its
+ * state is the overview's own headline right under, and the review controls
+ * and the rest of the desktop header live in the page too. Of the pull request
+ * it keeps the number, as the way back to it.
+ */
+export const PhoneBuildHeader = memo(
+  (props: {
+    buildNumber: number;
+    accountSlug: string;
+    projectName: string;
+    build: DocumentType<typeof _BuildFragment> | null;
+  }) => {
+    const { build } = props;
+    return (
+      <div className="border-b-thin flex flex-none items-center gap-3 px-4 py-3">
+        <div className="relative flex shrink-0">
+          <BrandLink
+            accountSlug={props.accountSlug}
+            projectName={props.projectName}
+          />
+          <SyncingIcon />
+        </div>
+        <div className="flex min-w-0 flex-1 flex-col justify-center">
+          <div className="mb-1 flex min-w-0 items-center gap-1">
+            <BuildModeIndicator
+              mode={build ? build.mode : BuildMode.Ci}
+              scale="sm"
+            />
+            <div className="truncate text-[15px] leading-tight font-semibold">
+              Build {props.buildNumber}
+              {build && build.name !== "default" ? ` • ${build.name}` : ""}
+            </div>
+            {/* Its bordered box outweighed the title beside it: here it keeps
+                the touch target and loses the box and the row height. */}
+            {build ? (
+              <div className="-my-2 flex shrink-0 [&_button]:border-transparent">
+                <BuildSwitcher build={build} />
+              </div>
+            ) : null}
+          </div>
+          <div className="flex min-w-0">
+            <ProjectLink
+              accountSlug={props.accountSlug}
+              projectName={props.projectName}
+            />
+          </div>
+        </div>
+        {/* The way back to where the review was asked: the desktop header
+            has the whole pull request button, a phone has room for this. */}
+        {build?.pullRequest ? (
+          <PullRequestNumberButton pullRequest={build.pullRequest} />
+        ) : null}
+        <NavUserControl />
       </div>
     );
   },

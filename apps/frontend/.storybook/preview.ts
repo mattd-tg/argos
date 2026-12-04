@@ -20,16 +20,13 @@ window.clientData ??= {
     releaseVersion: "storybook",
     contactEmail: "",
     github: {
-      appUrl: "",
       clientId: "",
-      loginUrl: "",
       marketplaceUrl: "",
     },
-    githubLight: { appUrl: "" },
-    gitlab: { loginUrl: "" },
     stripe: { pricingTableId: "", publishableKey: "" },
     server: { url: "" },
     api: { baseUrl: "" },
+    s3: { publicImageBaseUrl: "" },
     deployments: { baseDomain: "", customDomains: false },
   },
 };

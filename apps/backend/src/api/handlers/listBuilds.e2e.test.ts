@@ -24,6 +24,9 @@ const test = base.extend<{
     const project = await factory.Project.create({
       accountId: account.id,
       name: "web",
+    });
+    await factory.createProjectToken({
+      projects: [project],
       token: "the-awesome-token",
     });
     await use(project);
@@ -42,7 +45,7 @@ describe("listBuilds", () => {
         .set("Authorization", "Bearer invalid-token")
         .expect((res) => {
           expect(res.body.error).toBe(
-            `Project not found in Argos. If the issue persists, verify your token. (token: "invalid-token").`,
+            "Project not found in Argos. If the issue persists, verify your token.",
           );
         })
         .expect(401);

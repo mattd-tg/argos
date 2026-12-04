@@ -20,22 +20,29 @@ describe("buildMcpTools", () => {
         "addTestCommentReaction",
         "cancelAccountInvite",
         "createAccountInvites",
+        "createAccountProjectToken",
+        "createAccountWebhook",
         "createAutomationRule",
         "createBuildComment",
         "createMedia",
         "createMediaComment",
         "createProject",
+        "createProjectToken",
         "createReview",
         "createTestComment",
         "deactivateAutomationRule",
+        "deleteAccountProjectToken",
+        "deleteAccountWebhook",
         "deleteBuildComment",
         "deleteMedia",
         "deleteMediaComment",
+        "deleteProjectToken",
         "deleteTestComment",
         "dismissReview",
         "finalizeMedia",
         "getAccount",
         "getAccountAnalytics",
+        "getAccountWebhook",
         "getAutomationRule",
         "getBuild",
         "getBuildComment",
@@ -46,9 +53,12 @@ describe("buildMcpTools", () => {
         "getProjectDomain",
         "getTest",
         "getTestComment",
+        "getWebhookDelivery",
         "ignoreChange",
         "listAccountInvites",
         "listAccountMembers",
+        "listAccountProjectTokens",
+        "listAccountWebhooks",
         "listAutomationRules",
         "listBuildComments",
         "listBuildDiffs",
@@ -60,12 +70,15 @@ describe("buildMcpTools", () => {
         "listMediaVersions",
         "listProjectContributors",
         "listProjectDeployments",
+        "listProjectEvents",
+        "listProjectTokens",
         "listProjects",
         "listReviews",
         "listTeamDomains",
         "listTestChanges",
         "listTestComments",
         "listTests",
+        "listWebhookDeliveries",
         "removeAccountMember",
         "removeBuildCommentReaction",
         "removeBuildReviewers",
@@ -73,6 +86,7 @@ describe("buildMcpTools", () => {
         "removeProjectContributor",
         "removeTeamDomain",
         "removeTestCommentReaction",
+        "resendWebhookDelivery",
         "resetAccountInviteLink",
         "resolveBuildCommentThread",
         "resolveMediaCommentThread",
@@ -119,7 +133,6 @@ describe("buildMcpTools", () => {
       "finalizeDeployment",
       "getDeployment",
       // Internal token-exchange operations.
-      "exchangeCliToken",
       "exchangeGitHubActionsOidcToken",
       "exchangeGitHubActionsTokenlessToken",
       // Public operations.
@@ -274,11 +287,11 @@ describe("x-gitbook-mcp stamping", () => {
       | undefined;
     expect(createBuild).toBeDefined();
     expect(createBuild!["x-gitbook-mcp"]).toBeUndefined();
-    const exchangeCliToken = schema.paths?.["/auth/cli/token"]?.post as
-      | Record<string, unknown>
-      | undefined;
-    expect(exchangeCliToken).toBeDefined();
-    expect(exchangeCliToken!["x-gitbook-mcp"]).toBeUndefined();
+    const exchangeOidcToken = schema.paths?.[
+      "/auth/github-actions/oidc/exchange"
+    ]?.post as Record<string, unknown> | undefined;
+    expect(exchangeOidcToken).toBeDefined();
+    expect(exchangeOidcToken!["x-gitbook-mcp"]).toBeUndefined();
   });
 
   it("advertises the MCP server URL at the document root", () => {

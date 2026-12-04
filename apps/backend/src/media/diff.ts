@@ -7,7 +7,6 @@ import logger from "@/logger";
 import { diffImages } from "@/screenshot-diff/diff/image";
 import type { DiffResult } from "@/screenshot-diff/diff/types";
 import { S3FileHandle } from "@/storage";
-import { hashFileSha256 } from "@/util/hash";
 
 import { getMediaDiffKey } from "./key";
 import { headMediaObject } from "./object";
@@ -35,8 +34,6 @@ export async function computeMediaDiff(
     .withGraphFetched("[beforeVersion, afterVersion.media]");
 
   const { beforeVersion, afterVersion } = mediaDiff;
-  invariant(beforeVersion, "no before version");
-  invariant(afterVersion, "no after version");
   invariant(
     beforeVersion.isImage() && afterVersion.isImage(),
     "a media diff is only ever scheduled for two images",
@@ -45,7 +42,6 @@ export async function computeMediaDiff(
   // The mask is stored under the project's own prefix, and a pair is always
   // within one project — the pairing tuple starts with it.
   const afterMedia = afterVersion.media;
-  invariant(afterMedia, "no media on the after version");
 
   // Content-addressed keys, so the same key is the same bytes: identical halves
   // are answered without paying for two downloads and a compare.
@@ -75,7 +71,7 @@ export async function computeMediaDiff(
   invariant(beforeImage && afterImage, "both halves are images");
 
   try {
-    const result = await diffImages(beforeImage, afterImage, {});
+    const result = await diffImages(beforeImage, afterImage);
 
     const mask = result.file
       ? await uploadMediaDiffMask({
@@ -130,7 +126,7 @@ async function uploadMediaDiffMask(args: {
   projectId: string;
   resultFile: NonNullable<DiffResult["file"]>;
   context: MediaDiffContext;
-}): Promise<{ key: string; width: number | null; height: number | null }> {
+}): Promise<{ key: string; width: number; height: number }> {
   const { projectId, resultFile, context } = args;
   return Sentry.startSpan(
     {
@@ -142,8 +138,7 @@ async function uploadMediaDiffMask(args: {
       },
     },
     async () => {
-      const hash = await hashFileSha256(resultFile.path);
-      const key = getMediaDiffKey({ projectId, hash });
+      const key = getMediaDiffKey({ projectId, hash: resultFile.sha256 });
       const fileHandle = new S3FileHandle({
         ...context,
         key,
@@ -158,11 +153,7 @@ async function uploadMediaDiffMask(args: {
 
       await fileHandle.unlink();
 
-      return {
-        key,
-        width: resultFile.width ?? null,
-        height: resultFile.height ?? null,
-      };
+      return { key, width: resultFile.width, height: resultFile.height };
     },
   );
 }

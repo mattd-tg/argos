@@ -19,7 +19,9 @@ const test = base.extend<{
     await use(factory);
   },
   project: async ({ factory }, use) => {
-    const project = await factory.Project.create({
+    const project = await factory.Project.create();
+    await factory.createProjectToken({
+      projects: [project],
       token: "project-token",
     });
     await use(project);
@@ -43,7 +45,7 @@ describe("getAuthProjectPayloadFromBearerToken", () => {
     ).rejects.toMatchObject({
       statusCode: 401,
       message:
-        "This endpoint is not accessible with a user access token, only with a an Argos project token.",
+        "This endpoint requires a project token, not a personal access token.",
     });
 
     expect(querySpy).not.toHaveBeenCalled();
@@ -56,19 +58,21 @@ describe("getAuthProjectPayloadFromBearerToken", () => {
 
     expect(payload).toMatchObject({
       type: "project",
-      project: {
-        id: project.id,
-        token: "project-token",
-      },
+      projects: [{ id: project.id }],
     });
   });
 
-  test("refuses the encrypted token as stored in the database", async ({
+  test("refuses the hashed token as stored in the database", async ({
     project,
   }) => {
-    const { token: storedToken } = await knex("projects")
-      .where("id", project.id)
-      .first<{ token: string }>("token");
+    const { token: storedToken } = await knex("project_tokens")
+      .join(
+        "project_token_projects",
+        "project_token_projects.projectTokenId",
+        "project_tokens.id",
+      )
+      .where("project_token_projects.projectId", project.id)
+      .first<{ token: string }>("project_tokens.token");
     expect(storedToken).not.toBe("project-token");
 
     await expect(
@@ -91,9 +95,7 @@ describe("getAuthProjectPayloadFromBearerToken", () => {
 
     expect(payload).toMatchObject({
       type: "project",
-      project: {
-        id: project.id,
-      },
+      projects: [{ id: project.id }],
     });
   });
 
@@ -111,9 +113,7 @@ describe("getAuthProjectPayloadFromBearerToken", () => {
       getAuthProjectPayloadFromBearerToken("tokenless-bearer"),
     ).resolves.toMatchObject({
       type: "project",
-      project: {
-        id: project.id,
-      },
+      projects: [{ id: project.id }],
     });
 
     expect(getProject).toHaveBeenCalledWith("tokenless-bearer");
@@ -130,7 +130,8 @@ describe("getAuthProjectPayloadFromBearerToken", () => {
       getAuthProjectPayloadFromBearerToken("tokenless-bearer"),
     ).rejects.toMatchObject({
       statusCode: 401,
-      message: `Project not found. Ensure a project exists in Argos (https://app.argos-ci.com) and restart your test after setup. Persisting issue? Consider adding 'ARGOS_TOKEN' to your CI environment variables. (token: "tokenless-bearer").`,
+      message:
+        "No Argos project is linked to this GitHub repository. Create one at https://app.argos-ci.com or set ARGOS_TOKEN.",
     });
   });
 
@@ -141,7 +142,8 @@ describe("getAuthProjectPayloadFromBearerToken", () => {
       getAuthProjectPayloadFromBearerToken("project-token"),
     ).rejects.toMatchObject({
       statusCode: 401,
-      message: `Project not found in Argos. If the issue persists, verify your token. (token: "project-token").`,
+      message:
+        "This project token is no longer linked to any project. Create a new one.",
     });
   });
 
@@ -172,7 +174,8 @@ describe("getAuthProjectPayloadFromBearerToken", () => {
       getAuthProjectPayloadFromBearerToken("invalid-project-token"),
     ).rejects.toMatchObject({
       statusCode: 401,
-      message: `Project not found in Argos. If the issue persists, verify your token. (token: "invalid-project-token").`,
+      message:
+        "Project not found in Argos. If the issue persists, verify your token.",
     });
   });
 });

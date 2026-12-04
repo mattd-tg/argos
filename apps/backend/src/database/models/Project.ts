@@ -1,3 +1,4 @@
+import { DEFAULT_DIFF_PRESET, type DiffConfig } from "@argos/schemas/diff";
 import { ProjectNameSchema } from "@argos/schemas/project";
 import { assertNever } from "@argos/util/assertNever";
 import { invariant } from "@argos/util/invariant";
@@ -11,11 +12,12 @@ import type {
 } from "objection";
 import { z } from "zod";
 
+import type { AuthViewer } from "@/auth/payload";
 import config from "@/config";
+import { getGatewayProjectDefaultUserLevel } from "@/self-host/project-defaults";
 
-import { generateRandomString } from "../services/crypto";
 import { Model } from "../util/model";
-import { timestampsSchema } from "../util/schemas";
+import { diffConfigJsonSchema, timestampsSchema } from "../util/schemas";
 import { UserLevel, UserLevelJsonSchema } from "../util/user-level";
 import { Account } from "./Account";
 import { Build } from "./Build";
@@ -23,8 +25,7 @@ import { GithubRepository } from "./GithubRepository";
 import { GitlabProject } from "./GitlabProject";
 import { OriginRepository } from "./OriginRepository";
 import { ProjectUser } from "./ProjectUser";
-import { TeamUser } from "./TeamUser";
-import type { User } from "./User";
+import { Team } from "./Team";
 
 export type ProjectPermission =
   | "admin"
@@ -120,7 +121,11 @@ const ALL_PROJECT_PERMISSIONS: ProjectPermission[] = [
 export class Project extends Model {
   static override tableName = "projects";
 
-  static override deterministicEncryptedAttributes = ["token"];
+  // Listed because the schema's `allOf` hides them from Objection: a preset is
+  // a JSON string, which Postgres rejects unless it is encoded.
+  static override get jsonAttributes() {
+    return ["ignoreConfig", "diffConfig"];
+  }
 
   static override jsonSchema = {
     allOf: [
@@ -130,7 +135,6 @@ export class Project extends Model {
         required: ["name", "accountId"],
         properties: {
           name: z.toJSONSchema(ProjectNameSchema) as JSONSchema,
-          token: { type: "string" },
           private: { type: ["null", "boolean"] },
           defaultBaseBranch: { type: ["null", "string"] },
           autoApprovedBranchGlob: { type: ["null", "string"] },
@@ -142,6 +146,7 @@ export class Project extends Model {
           gitlabProjectId: { type: ["null", "string"] },
           originRepositoryId: { type: ["null", "string"] },
           prCommentEnabled: { type: "boolean" },
+          githubDeploymentEnabled: { type: "boolean" },
           githubActionsOidcEnabled: { type: "boolean" },
           tokenlessAuthEnabled: { type: "boolean" },
           deploymentEnabled: { type: "boolean" },
@@ -158,6 +163,7 @@ export class Project extends Model {
           defaultUserLevel: {
             anyOf: [{ type: "null" }, UserLevelJsonSchema as JSONSchema],
           },
+          diffConfig: diffConfigJsonSchema,
           ignoreConfig: {
             anyOf: [
               { type: "null" },
@@ -187,7 +193,6 @@ export class Project extends Model {
   };
 
   name!: string;
-  token!: string;
   private!: boolean | null;
   defaultBaseBranch!: string | null;
   autoApprovedBranchGlob!: string | null;
@@ -203,6 +208,7 @@ export class Project extends Model {
   gitlabProjectId!: string | null;
   originRepositoryId!: string | null;
   prCommentEnabled!: boolean;
+  githubDeploymentEnabled!: boolean;
   githubActionsOidcEnabled!: boolean;
   tokenlessAuthEnabled!: boolean;
   deploymentEnabled!: boolean;
@@ -211,6 +217,8 @@ export class Project extends Model {
   awaitingReviewStatus!: "failure" | "pending";
   defaultUserLevel!: UserLevel | null;
   ignoreConfig!: ProjectIgnoreConfig | null;
+  /** How the project's screenshots are compared, `null` for the default. */
+  diffConfig!: DiffConfig | null;
   deploymentProdBranchGlob!: string | null;
   /**
    * Last build number allocated for this project. Incremented atomically by
@@ -236,6 +244,10 @@ export class Project extends Model {
    */
   $getIgnoreConfig(): ResolvedIgnoreConfig {
     return resolveIgnoreConfig(this.ignoreConfig);
+  }
+
+  $getDiffConfig(): DiffConfig {
+    return this.diffConfig ?? DEFAULT_DIFF_PRESET;
   }
 
   override $formatDatabaseJson(json: Pojo) {
@@ -308,22 +320,15 @@ export class Project extends Model {
 
   override async $beforeInsert(queryContext: QueryContext) {
     await super.$beforeInsert(queryContext);
-    this.token = this.token || Project.generateToken();
-    // Gateway enrollment makes people team contributors, who see only the
-    // projects that grant them a level: a default on every new project lets
-    // each of them review it, including people who enroll later.
-    if (
-      this.defaultUserLevel === undefined &&
-      config.get("twingate.gateway.enrollment.enabled") &&
-      this.accountId === config.get("twingate.gateway.enrollment.teamAccountId")
-    ) {
-      this.defaultUserLevel = "reviewer";
+    const gatewayLevel = getGatewayProjectDefaultUserLevel(this.accountId);
+    if (this.defaultUserLevel === undefined && gatewayLevel) {
+      this.defaultUserLevel = gatewayLevel;
     }
   }
 
   static async getPermissions(
     project: Project,
-    user: User | null,
+    auth: AuthViewer | null,
   ): Promise<ProjectPermission[]> {
     // A deleted project grants nothing to anyone, and this is where that is
     // enforced for the whole application. Every surface that reaches a project
@@ -338,7 +343,7 @@ export class Project extends Model {
 
     const [isPublic, membershipPermissions] = await Promise.all([
       project.$checkIsPublic(),
-      Project.getMembershipPermissions(project, user),
+      Project.getMembershipPermissions(project, auth),
     ]);
     if (membershipPermissions.length > 0) {
       return membershipPermissions;
@@ -357,7 +362,7 @@ export class Project extends Model {
    */
   static async getMembershipPermissions(
     project: Project,
-    user: User | null,
+    auth: AuthViewer | null,
   ): Promise<ProjectPermission[]> {
     // Repeated rather than left to the caller: this is a public entry point of
     // its own, and a deleted project has no members either.
@@ -366,42 +371,43 @@ export class Project extends Model {
     }
 
     // An anonymous visitor is a member of nothing.
-    if (!user) {
+    if (!auth) {
       return [];
     }
+    const { user } = auth;
 
     // If it's a staff user, they have all permissions.
     if (user.staff) {
       return ALL_PROJECT_PERMISSIONS;
     }
 
-    await project.$fetchGraph("account", { skipFetched: true });
-    invariant(project.account);
+    const { account } = await project.$fetchGraph("account", {
+      skipFetched: true,
+    });
 
     // If it's a personal project, only the owner can access the project.
-    if (project.account.type === "user") {
-      return project.account.userId === user.id ? ALL_PROJECT_PERMISSIONS : [];
+    if (account.type === "user") {
+      return account.userId === user.id ? ALL_PROJECT_PERMISSIONS : [];
     }
 
-    const [projectUser, teamUser] = await Promise.all([
+    invariant(account.teamId, "Team account has no team");
+    const [projectUser, teamAccess] = await Promise.all([
       ProjectUser.query()
         .select("userLevel")
         .findOne({ projectId: project.id, userId: user.id }),
-      TeamUser.query().select("userLevel").findOne({
-        teamId: project.account.teamId,
-        userId: user.id,
-      }),
+      Team.getAccess(account.teamId, auth),
     ]);
 
-    // If the user is not part of the team, they are a member of nothing.
-    if (!teamUser) {
+    // Outside the team, or kept out by its required sign-in method: a member
+    // of nothing.
+    if (teamAccess.type !== "member") {
       return [];
     }
 
     // If the user is part of the team, we apply permissions based on their level.
-    switch (teamUser.userLevel) {
-      // Owners and members of the team have all permissions.
+    switch (teamAccess.userLevel) {
       case "owner":
+      case "billing":
       case "member":
         return ALL_PROJECT_PERMISSIONS;
 
@@ -430,16 +436,16 @@ export class Project extends Model {
       }
       // eslint-disable-next-line no-fallthrough
       default:
-        assertNever(teamUser.userLevel);
+        assertNever(teamAccess.userLevel);
     }
   }
 
-  async $getPermissions(user: User | null) {
-    return Project.getPermissions(this, user);
+  async $getPermissions(auth: AuthViewer | null) {
+    return Project.getPermissions(this, auth);
   }
 
-  async $getMembershipPermissions(user: User | null) {
-    return Project.getMembershipPermissions(this, user);
+  async $getMembershipPermissions(auth: AuthViewer | null) {
+    return Project.getMembershipPermissions(this, auth);
   }
 
   async $checkIsPublic(trx?: TransactionOrKnex) {
@@ -462,14 +468,6 @@ export class Project extends Model {
 
     // Origin repositories are never public.
     return false;
-  }
-
-  /**
-   * Generate a new token for the project.
-   */
-  static generateToken() {
-    const token = generateRandomString(34);
-    return `argos_${token}`;
   }
 
   /**
@@ -544,10 +542,22 @@ export class Project extends Model {
     return this.$getDefaultGitRepoBranch();
   }
 
+  /**
+   * Get a function telling whether deployments of a branch are production
+   * deployments.
+   */
+  async $getDeploymentProductionBranchMatcher(): Promise<
+    (branch: string) => boolean
+  > {
+    const glob = await this.$getDeploymentProductionBranchGlob();
+    return (branch) => minimatch(branch, glob);
+  }
+
   async getUrl() {
-    await this.$fetchGraph("account", { skipFetched: true });
-    invariant(this.account, "account is not fetched");
-    const pathname = `/${this.account.slug}/${this.name}`;
+    const { account } = await this.$fetchGraph("account", {
+      skipFetched: true,
+    });
+    const pathname = `/${account.slug}/${this.name}`;
     return `${config.get("server.url")}${pathname}`;
   }
 }

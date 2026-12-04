@@ -3,15 +3,15 @@ import * as Sentry from "@sentry/react";
 import { Helmet } from "react-helmet";
 import { Navigate, useParams, useSearchParams } from "react-router";
 
-import { config } from "@/config";
 import { useAuth } from "@/containers/Auth";
 import { Layout } from "@/containers/Layout";
 import { Linkify } from "@/containers/Linkify";
 import { UniversalNavigate } from "@/containers/Redirect";
 import { Alert, AlertActions, AlertText, AlertTitle } from "@/ui/Alert";
-import { LinkButton } from "@/ui/Button";
+import { Button, LinkButton } from "@/ui/Button";
 import { Container } from "@/ui/Container";
 import { APIError, fetchApi } from "@/util/api";
+import { checkIsNetworkError } from "@/util/network-error";
 import {
   AuthProvider,
   checkIsAuthProvider,
@@ -22,6 +22,9 @@ import { getPostAuthURL } from "@/util/welcome";
 import { NotFound } from "./NotFound";
 
 function extractErrorMessage(error: unknown) {
+  if (checkIsNetworkError(error)) {
+    return "Your browser could not reach Argos. Check your connection and sign in again.";
+  }
   if (
     error instanceof APIError &&
     error.data &&
@@ -48,44 +51,95 @@ function getLoginUrl(error: unknown) {
   return "/login";
 }
 
-interface NativeAuthCallbackProps {
+type LinkConfirmation = { teamName: string; code: string; state: string };
+
+/**
+ * Redeem the code the provider sent back. Linking the signed-in account to a
+ * team's single sign-on waits on the user's confirmation instead.
+ */
+async function exchangeCode(input: {
   provider: AuthProvider;
+  data: { code: string; state: string; confirmLink?: true };
+  redirect: string;
+}): Promise<LinkConfirmation | null> {
+  const data = await fetchApi<
+    | { creation: boolean; hasAutoInvite: boolean }
+    | { linkConfirmation: LinkConfirmation }
+  >(`/auth/${input.provider}`, { data: input.data });
+  if ("linkConfirmation" in data) {
+    return data.linkConfirmation;
+  }
+  // The server set the session cookie on the response. Do a full
+  // navigation so the app re-bootstraps as the logged-in user.
+  window.location.replace(
+    getPostAuthURL({
+      creation: data.creation,
+      hasAutoInvite: data.hasAutoInvite,
+      redirect: input.redirect,
+    }),
+  );
+  return null;
 }
 
-function NativeAuthCallback(props: NativeAuthCallbackProps) {
+function SamlLinkConfirmation(props: {
+  teamName: string;
+  cancelHref: string;
+  onConfirm: () => Promise<void>;
+}) {
+  const { teamName } = props;
+  return (
+    <Layout>
+      <Container className="mt-12 max-w-md">
+        <Helmet>
+          <title>Link single sign-on</title>
+        </Helmet>
+        <Alert>
+          <AlertTitle>
+            Link your Argos account to {teamName} single sign-on?
+          </AlertTitle>
+          <AlertText>
+            Once linked, {teamName} can sign you in to this account through its
+            identity provider. Continue only if you started this sign-in.
+          </AlertText>
+          <AlertActions className="flex justify-center gap-2">
+            <LinkButton href={props.cancelHref} variant="secondary">
+              Cancel
+            </LinkButton>
+            <Button onAsyncAction={props.onConfirm}>Link account</Button>
+          </AlertActions>
+        </Alert>
+      </Container>
+    </Layout>
+  );
+}
+
+function AuthCallback(props: { provider: AuthProvider }) {
   const { provider } = props;
   const [searchParams] = useSearchParams();
   const code = searchParams.get("code");
   const state = searchParams.get("state");
   const errorParam = searchParams.get("error");
-  const redirectUri = state ? getRedirectFromState({ state, provider }) : null;
+  const redirectUri = state ? getRedirectFromState(state) : null;
   const [authError, setAuthError] = useState<Error | null>(null);
+  const [linkConfirmation, setLinkConfirmation] =
+    useState<LinkConfirmation | null>(null);
   useEffect(() => {
-    if (!code || !redirectUri) {
+    if (!code || !state || !redirectUri) {
       return;
     }
 
-    fetchApi<{ creation: boolean; hasAutoInvite: boolean }>(
-      `/auth/${provider}`,
-      {
-        data: { code },
-      },
-    )
-      .then((data) => {
-        // The server set the session cookie on the response. Do a full
-        // navigation so the app re-bootstraps as the logged-in user.
-        window.location.replace(
-          getPostAuthURL({
-            creation: data.creation,
-            hasAutoInvite: data.hasAutoInvite,
-            redirect: redirectUri,
-          }),
-        );
-      })
+    exchangeCode({ provider, data: { code, state }, redirect: redirectUri })
+      .then(setLinkConfirmation)
       .catch((error) => {
         setAuthError(error);
       });
-  }, [code, provider, redirectUri]);
+  }, [code, state, provider, redirectUri]);
+
+  // The user's connection, not a bug: shown without going through the
+  // ErrorBoundary, which would report it.
+  if (authError && checkIsNetworkError(authError)) {
+    return <ErrorFallback error={authError} />;
+  }
 
   // If a authError is thrown, it will be caught by the ErrorBoundary.
   if (authError) {
@@ -101,19 +155,37 @@ function NativeAuthCallback(props: NativeAuthCallbackProps) {
     return <UniversalNavigate to="/login" replace />;
   }
 
+  if (linkConfirmation) {
+    return (
+      <SamlLinkConfirmation
+        teamName={linkConfirmation.teamName}
+        cancelHref={redirectUri}
+        onConfirm={async () => {
+          await exchangeCode({
+            provider,
+            data: {
+              code: linkConfirmation.code,
+              state: linkConfirmation.state,
+              confirmLink: true,
+            },
+            redirect: redirectUri,
+          });
+        }}
+      />
+    );
+  }
+
   return null;
 }
 
-function ErrorFallback(props: { error: unknown; provider: AuthProvider }) {
-  const { error, provider } = props;
+function ErrorFallback(props: { error: unknown }) {
+  const { error } = props;
   const auth = useAuth();
   const [searchParams] = useSearchParams();
 
   if (auth.status === "authenticated") {
     const state = searchParams.get("state");
-    const redirectUri = state
-      ? getRedirectFromState({ state, provider })
-      : null;
+    const redirectUri = state ? getRedirectFromState(state) : null;
     const errorMessage = extractErrorMessage(error);
     if (errorMessage) {
       return (
@@ -142,28 +214,6 @@ function ErrorFallback(props: { error: unknown; provider: AuthProvider }) {
 }
 
 export function Component() {
-  const auth = useAuth();
-
-  if (config.auth.gatewayManaged) {
-    if (auth.status === "authenticated") {
-      return <Navigate to="/" replace />;
-    }
-    return (
-      <Layout>
-        <Container>
-          <Helmet>
-            <title>Authentication</title>
-          </Helmet>
-          <p>Access is provided by Twingate.</p>
-        </Container>
-      </Layout>
-    );
-  }
-
-  return <NativeAuthCallbackRoute />;
-}
-
-function NativeAuthCallbackRoute() {
   const params = useParams();
   const { provider } = params;
   if (!provider || !checkIsAuthProvider(provider)) {
@@ -172,11 +222,9 @@ function NativeAuthCallbackRoute() {
 
   return (
     <Sentry.ErrorBoundary
-      fallback={({ error }) => (
-        <ErrorFallback error={error} provider={provider} />
-      )}
+      fallback={({ error }) => <ErrorFallback error={error} />}
     >
-      <NativeAuthCallback provider={provider} />
+      <AuthCallback provider={provider} />
     </Sentry.ErrorBoundary>
   );
 }

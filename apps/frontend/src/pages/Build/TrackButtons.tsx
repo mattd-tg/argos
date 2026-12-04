@@ -16,7 +16,12 @@ import {
 import { EvaluationStatus } from "./EvaluationStatus";
 import { useRejectCommentInvite } from "./RejectCommentDialog";
 
-function useEvaluationToggle(props: {
+/**
+ * Marks a diff (or its whole collapsed group) with a verdict, or clears the
+ * mark when it already has that one. Shared with the phone dock, which draws
+ * its own buttons.
+ */
+export function useEvaluationToggle(props: {
   diffId: string;
   diffGroup: string | null;
   target: EvaluationStatus;
@@ -25,7 +30,7 @@ function useEvaluationToggle(props: {
   const [checkIsPending, acknowledge, planDeferredAck] =
     useAcknowledgeMarkedDiff();
   const promptRejectComment = useRejectCommentInvite();
-  const { diffs } = useBuildDiffState();
+  const { diffs, isStackCollapsed } = useBuildDiffState();
   const [status, setStatus] = useBuildDiffStatusState({
     diffId,
     diffGroup,
@@ -44,7 +49,7 @@ function useEvaluationToggle(props: {
       // before the rejection re-sorts the list) so it runs once the reviewer
       // submits or skips the note; otherwise proceed as normal.
       if (target === EvaluationStatus.Rejected) {
-        const rejectDiffId = diffGroup
+        const rejectDiffId = isStackCollapsed(diffGroup)
           ? (diffs.find((diff) => diff.group === diffGroup)?.id ?? diffId)
           : diffId;
         const proceed = planDeferredAck();

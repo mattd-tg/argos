@@ -7,8 +7,8 @@
  * operation to the OpenAPI document automatically adds the matching tool.
  *
  * Operations can customize their MCP projection with the `x-mcp` extension
- * ({@link XMcpExtension}): opt out entirely, or override the tool name and
- * agent-facing description.
+ * ({@link XMcpExtension}): opt out entirely, override the tool name and
+ * agent-facing description, or flag a `POST` as destructive.
  */
 import { z } from "zod";
 
@@ -27,13 +27,16 @@ export type McpToolDefinition = {
   title: string | undefined;
   description: string;
   /**
-   * Zod schemas, passed to the MCP SDK as-is: it converts them to JSON Schema
-   * for `tools/list` (`io: "input"` for inputs, `io: "output"` for outputs)
-   * and validates `tools/call` arguments and structured results against them.
+   * Zod schemas, passed to the MCP SDK: it converts them to JSON Schema for
+   * `tools/list` (`io: "input"` for inputs, `io: "output"` for outputs) and
+   * validates `tools/call` arguments and structured results against them.
+   * The input schema goes through `validateOnly` (`server.ts`), so tools get
+   * the raw arguments rather than the Zod output.
    */
   inputSchema: z.ZodObject;
   outputSchema: z.ZodObject | undefined;
   annotations: {
+    title?: string;
     readOnlyHint: boolean;
     destructiveHint: boolean;
     idempotentHint: boolean;
@@ -216,8 +219,10 @@ function buildTool(
     inputSchema,
     outputSchema,
     annotations: {
+      // The Claude connectors directory reads the title from here.
+      ...(operation.summary ? { title: operation.summary } : {}),
       readOnlyHint: method === "get",
-      destructiveHint: method === "delete",
+      destructiveHint: xMcp?.destructive ?? method === "delete",
       idempotentHint:
         method === "get" || method === "put" || method === "delete",
       openWorldHint: false,

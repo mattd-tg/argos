@@ -2,13 +2,16 @@ import { z } from "zod";
 import { ZodOpenApiOperationObject } from "zod-openapi";
 
 import { Deployment } from "@/database/models/Deployment";
+import { isValidPgBigInt } from "@/database/util/biginteger";
 import { boom } from "@/util/error";
 
+import { findAuthProject } from "../auth/project";
 import {
   DeploymentSchema,
   serializeDeployment,
 } from "../schema/primitives/deployment";
 import {
+  forbidden,
   invalidParameters,
   notFound,
   serverError,
@@ -22,7 +25,7 @@ export const getDeploymentOperation = {
   summary: "Get a deployment",
   description: "Retrieve a single deployment by its ID.",
   tags: ["Deployments"],
-  security: projectTokenAuth,
+  security: projectTokenAuth(["deployments:write"], ["projects:read"]),
   requestParams: {
     path: z.object({
       deploymentId: z.string().meta({ description: "The deployment ID" }),
@@ -39,6 +42,7 @@ export const getDeploymentOperation = {
     },
     "400": invalidParameters,
     "401": unauthorized,
+    "403": forbidden,
     "404": notFound,
     "500": serverError,
   },
@@ -49,13 +53,15 @@ export const getDeployment: CreateAPIHandler = ({ get }) => {
     const { deploymentId } = req.ctx.params;
     const [auth, deployment] = await Promise.all([
       req.ctx.auth(),
-      Deployment.query().findById(deploymentId),
+      isValidPgBigInt(deploymentId)
+        ? Deployment.query().findById(deploymentId)
+        : null,
     ]);
     if (!deployment) {
       throw boom(404, "Deployment not found");
     }
 
-    if (deployment.projectId !== auth.project.id) {
+    if (!findAuthProject(auth, deployment.projectId)) {
       throw boom(401, "Unauthorized");
     }
 

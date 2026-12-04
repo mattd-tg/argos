@@ -9,6 +9,15 @@ import {
   ArgosDeploymentStack,
   ArgosDeploymentStackPropsSchema,
 } from "../lib/deployment-stack.ts";
+import { getFilesStackName } from "../lib/files-cdn.ts";
+import {
+  ArgosFilesStack,
+  ArgosFilesStackPropsSchema,
+} from "../lib/files-stack.ts";
+import {
+  ArgosPublicFilesStack,
+  ArgosPublicFilesStackPropsSchema,
+} from "../lib/public-files-stack.ts";
 import { ArgosReplicaStack } from "../lib/replica-stack.ts";
 
 const app = new cdk.App();
@@ -104,6 +113,54 @@ if (assetsConfig) {
       account: process.env["CDK_DEFAULT_ACCOUNT"],
       // Must be us-east-1: CloudFront only accepts an ACM certificate issued
       // there, whatever region the distribution serves from.
+      region: "us-east-1",
+    },
+  });
+}
+
+const publicFilesConfig = rawProps.publicFiles ?? null;
+
+// The app uploads and serves every public file from this bucket, so production
+// without it is uploads failing, not a stack left out.
+if (props.stage === "production" && !publicFilesConfig) {
+  throw new Error(
+    "Missing `publicFiles` in the production config: refusing to synth without the public files stack.",
+  );
+}
+
+if (publicFilesConfig) {
+  const publicFilesProps = ArgosPublicFilesStackPropsSchema.parse({
+    stage: props.stage,
+    ...publicFilesConfig,
+  });
+
+  new ArgosPublicFilesStack(app, `argos-public-files-${props.stage}`, {
+    ...publicFilesProps,
+    env: {
+      account: process.env["CDK_DEFAULT_ACCOUNT"],
+      // For the CloudFront certificate, like the assets stack. The app's S3
+      // client for this bucket assumes it (`PUBLIC_FILES_REGION` in
+      // `apps/backend/src/storage/public-files.ts`).
+      region: "us-east-1",
+    },
+  });
+}
+
+// One distribution serves every stage's files (`/development/`, `/test/`), as
+// ImageKit did, so only the stage whose config describes it creates it.
+const filesConfig = rawProps.files ?? null;
+
+if (filesConfig) {
+  const filesProps = ArgosFilesStackPropsSchema.parse({
+    stage: props.stage,
+    ...filesConfig,
+  });
+
+  new ArgosFilesStack(app, getFilesStackName(props.stage), {
+    ...filesProps,
+    env: {
+      account: process.env["CDK_DEFAULT_ACCOUNT"],
+      // For the CloudFront certificate, and next to the root bucket.
       region: "us-east-1",
     },
   });

@@ -6,7 +6,9 @@ import { TransactionOrKnex } from "objection";
 import { z } from "zod";
 import { ZodOpenApiOperationObject } from "zod-openapi";
 
+import { getCapacityRejection } from "@/account/capacity";
 import { job as buildJob } from "@/build";
+import { abortBuild } from "@/build/abortBuild";
 import { finalizeBuild } from "@/build/finalizeBuild";
 import { raw, transaction } from "@/database";
 import {
@@ -16,11 +18,16 @@ import {
   Screenshot,
   ScreenshotBucket,
 } from "@/database/models";
-import { insertFilesAndScreenshots } from "@/database/services/screenshots";
+import {
+  insertScreenshotFiles,
+  insertScreenshots,
+} from "@/database/services/screenshots";
+import { isValidPgBigInt } from "@/database/util/biginteger";
 import { boom } from "@/util/error";
 import { redisLock } from "@/util/redis";
 
-import { assertAuthAttributes } from "../auth/project";
+import { assertAuthCanWriteBuild } from "../auth/build";
+import { findAuthProject } from "../auth/project";
 import {
   BuildIdSchema,
   BuildSchema,
@@ -68,7 +75,7 @@ export const updateBuildOperation = {
   description:
     "Add screenshots to an existing build and update its metadata. Used to push the screenshots of a parallel shard, identified by `parallelIndex` and `parallelTotal`.",
   tags: ["Builds"],
-  security: projectTokenAuth,
+  security: projectTokenAuth(["builds:write"]),
   requestParams: {
     path: z.object({
       buildId: BuildIdSchema,
@@ -110,9 +117,11 @@ export const updateBuild: CreateAPIHandler = ({ put }) => {
 
     const [auth, build] = await Promise.all([
       req.ctx.auth(),
-      Build.query()
-        .findById(buildId)
-        .withGraphFetched("compareScreenshotBucket"),
+      isValidPgBigInt(buildId)
+        ? Build.query()
+            .findById(buildId)
+            .withGraphFetched("compareScreenshotBucket")
+        : null,
     ]);
 
     if (!build) {
@@ -125,13 +134,11 @@ export const updateBuild: CreateAPIHandler = ({ put }) => {
 
     // Before anything is answered about the build: ids are sequential, and the
     // retry path below returns the whole build.
-    if (build.projectId !== auth.project.id) {
+    const project = findAuthProject(auth, build.projectId);
+    if (!project) {
       throw boom(403, "Build does not belong to project");
     }
-
-    assertAuthAttributes(auth, {
-      sha: build.compareScreenshotBucket.commit,
-    });
+    assertAuthCanWriteBuild(auth, build);
 
     if (build.compareScreenshotBucket.complete) {
       // The request that finalized the build may be retried (e.g. its response
@@ -152,8 +159,19 @@ export const updateBuild: CreateAPIHandler = ({ put }) => {
       throw boom(409, "Build is already finalized");
     }
 
+    // Checked again on every request: usage counts a build once it is
+    // finalized, so others may have used up the account since this one opened.
+    const { account } = await project.$fetchGraph("account", {
+      skipFetched: true,
+    });
+    const rejection = await getCapacityRejection(account, "Build");
+    if (rejection) {
+      await abortBuild(build, rejection.reason);
+      throw boom(402, rejection.message);
+    }
+
     const ctx = {
-      project: auth.project,
+      project,
       build,
       body,
       requestId,
@@ -225,6 +243,8 @@ async function handleUpdateParallel(ctx: Context) {
     throw boom(400, "`parallelIndex` is required when `final` is `false`");
   }
 
+  await insertScreenshotFiles(body.screenshots);
+
   const complete = await redisLock.acquire(
     ["update-build-parallel", build.id],
     () =>
@@ -242,7 +262,7 @@ async function handleUpdateParallel(ctx: Context) {
           return false;
         }
 
-        await insertFilesAndScreenshots({
+        await insertScreenshots({
           screenshots: body.screenshots,
           build,
           shard,
@@ -356,13 +376,7 @@ async function completeParallelShard(params: {
     .select("batchCount");
 
   if (expectedTotal && expectedTotal === patchedBuild.batchCount) {
-    await Promise.all([
-      finalizeBuild({ build, trx }),
-      // If the build was marked as partial, then it was obviously an error, we unmark it.
-      build.partial
-        ? Build.query(trx).where("id", build.id).patch({ partial: false })
-        : null,
-    ]);
+    await finalizeBuild({ build, trx });
     return true;
   }
 
@@ -382,6 +396,7 @@ async function handleUpdateSingle(ctx: Context) {
   const { body, build } = ctx;
   const final = body.final ?? true;
   const metadata = body.metadata ?? null;
+  await insertScreenshotFiles(body.screenshots);
   // Serialize the requests of a single build. The api-client aborts and retries
   // a request after a timeout while the server may still be processing the
   // original one, so two requests can run concurrently. Without a unique
@@ -391,7 +406,7 @@ async function handleUpdateSingle(ctx: Context) {
     ["update-build-single", build.id],
     () =>
       transaction(async (trx) => {
-        await insertFilesAndScreenshots({
+        await insertScreenshots({
           screenshots: body.screenshots,
           build,
           trx,

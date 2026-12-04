@@ -24,6 +24,9 @@ loggedTest("account invoices - billing history", async ({ page, team }) => {
   await expect(rows.first()).toContainText("ARGOS-0005");
   await expect(rows.first()).toContainText("Due");
   await expect(rows.first()).toContainText("€249.00");
+  // The tax a total includes reads under it, and only where some was charged.
+  await expect(rows.first()).toContainText("incl. €41.50 tax");
+  await expect(rows.nth(1)).not.toContainText("tax");
   await expect(rows.nth(1)).toContainText("Paid");
   await expect(rows.nth(2)).toContainText("Void");
   // Stripe keeps a refunded invoice paid: the refund has to show regardless.
@@ -59,6 +62,26 @@ loggedTest(
     await expect(page).toHaveURL(
       new RegExp(`/${team.account.slug}/settings/invoices`),
     );
+  },
+);
+
+loggedTest(
+  "account invoices - read by a billing member",
+  async ({ page, team, auth }) => {
+    await createInvoicesScenario({ accountId: team.account.id });
+    await TeamUser.query()
+      .patch({ userLevel: "billing" })
+      .where({ teamId: team.team.id, userId: auth.user.id });
+
+    await page.goto(`/${team.account.slug}/settings`);
+    await expect(page.getByRole("link", { name: "Billing" })).toBeVisible();
+    // Billing, not the settings an owner administers.
+    await expect(
+      page.getByRole("link", { name: "Authentication" }),
+    ).toHaveCount(0);
+
+    await page.getByRole("link", { name: "Invoices" }).click();
+    await expect(page.getByRole("row")).toHaveCount(5);
   },
 );
 

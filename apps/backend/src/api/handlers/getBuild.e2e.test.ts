@@ -39,6 +39,9 @@ const test = base.extend<{
     const project = await factory.Project.create({
       accountId: account.id,
       name: "web",
+    });
+    await factory.createProjectToken({
+      projects: [project],
       token: "the-awesome-token",
     });
     await use(project);
@@ -97,7 +100,7 @@ describe("getBuild", () => {
         .set("Authorization", "Bearer invalid-token")
         .expect((res) => {
           expect(res.body.error).toBe(
-            `Project not found in Argos. If the issue persists, verify your token. (token: "invalid-token").`,
+            "Project not found in Argos. If the issue persists, verify your token.",
           );
         })
         .expect(401);
@@ -113,10 +116,12 @@ describe("getBuild", () => {
         expect(res.body).toEqual({
           id: build.id,
           number: build.number,
+          name: "default",
+          type: null,
           status: "no-changes",
           url: "http://localhost:3000/acme/web/builds/1",
           notification: {
-            description: "3 changed, 1 added, 4 removed — no changes found",
+            description: "3 changed, 1 added, 4 removed, no changes found",
             context: "argos",
             github: { state: "success" },
             gitlab: { state: "success" },

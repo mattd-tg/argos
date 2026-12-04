@@ -27,6 +27,7 @@ import {
 import { subscribeUserToCommentThread } from "@/database/services/comment-notification-subscription";
 import { transaction } from "@/database/transaction";
 import { isValidPgBigInt } from "@/database/util/biginteger";
+import { trySendProjectEvent } from "@/event/send";
 import { sendNotification } from "@/notification";
 import { getProjectNotificationRecipients } from "@/project/members";
 import { boom } from "@/util/error";
@@ -200,7 +201,7 @@ export async function createBuildReview(input: {
         ? await pendingReview
             .$query(trx)
             .patchAndFetch({ state, automatic, agent })
-        : await BuildReview.query(trx).insert({
+        : await BuildReview.query(trx).insertAndFetch({
             buildId: build.id,
             userId,
             state,
@@ -275,6 +276,7 @@ export async function createBuildReview(input: {
         payload: { build, compareScreenshotBucket, buildReview },
       },
     }),
+    trySendProjectEvent({ name: "build.reviewed", build, buildReview }),
     // Automatic reviews are silent: the user didn't act, so don't subscribe
     // them to the build and don't email subscribers about the review.
     automatic
@@ -316,7 +318,6 @@ async function notifyBuildSubscribers(input: {
     return;
   }
   const project = await getCommentTargetProject({ type: "build", build });
-  invariant(project.account, "project account not found");
   const recipients = await getProjectNotificationRecipients({
     project,
     userIds: candidates,

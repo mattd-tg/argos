@@ -6,7 +6,10 @@ import { slugJsonSchema } from "@argos/util/slug";
 import { memoize } from "lodash-es";
 import { raw, type Pojo, type RelationMappings } from "objection";
 
+import type { AuthViewer } from "@/auth/payload";
+
 import { computeAdditionalScreenshots } from "../services/additional-screenshots";
+import type { PlanLimitAlertLevel } from "../services/plan-limit-alert";
 import { Model } from "../util/model";
 import { timestampsSchema } from "../util/schemas";
 import { DiscordWebhook } from "./DiscordWebhook";
@@ -17,10 +20,14 @@ import { MsTeamsWebhook } from "./MsTeamsWebhook";
 import { OriginInstallation } from "./OriginInstallation";
 import { Plan } from "./Plan";
 import { Project } from "./Project";
-import { clampedStorybookCount, ScreenshotBucket } from "./ScreenshotBucket";
+import {
+  bucketBilledAt,
+  clampedStorybookCount,
+  ScreenshotBucket,
+} from "./ScreenshotBucket";
 import { SlackInstallation } from "./SlackInstallation";
-import { Subscription } from "./Subscription";
-import { Team, type GetPermissionsOptions } from "./Team";
+import { RUNNING_SUBSCRIPTION_STATUSES, Subscription } from "./Subscription";
+import { Team } from "./Team";
 import { TeamSamlConfig } from "./TeamSamlConfig";
 import { User } from "./User";
 
@@ -102,6 +109,7 @@ type AccountSubscriptionManager = {
   getAdditionalScreenshotCost(options?: {
     to?: "previousUsage";
   }): Promise<number>;
+  getProjectedAdditionalScreenshotCost(): Promise<number>;
   getCurrentPeriodConsumptionRatio(): Promise<number>;
   checkIsOutOfCapacity(): Promise<"flat-rate" | "trialing" | null>;
   getIncludedScreenshots(): Promise<number>;
@@ -155,9 +163,19 @@ function computeAccountSubscriptionStatus(args: {
   return "canceled";
 }
 
-export type AccountPermission = "admin" | "view";
+export type AccountPermission = "admin" | "billing" | "view";
 
-export const ALL_ACCOUNT_PERMISSIONS: AccountPermission[] = ["admin", "view"];
+export const ALL_ACCOUNT_PERMISSIONS: AccountPermission[] = [
+  "admin",
+  "billing",
+  "view",
+];
+
+/**
+ * Usage a flat-rate plan may reach, as a share of its included screenshots,
+ * before its builds and uploads are rejected.
+ */
+export const FLAT_RATE_MAX_CONSUMPTION_RATIO = 1.1;
 
 export class Account extends Model {
   static override tableName = "accounts";
@@ -191,7 +209,11 @@ export class Account extends Model {
           },
           blockWhenSpendLimitIsReached: { type: "boolean" },
           lastOverageAlertThreshold: { type: ["integer", "null"] },
+          lastPlanLimitAlertLevel: { type: ["string", "null"] },
+          lastPlanLimitAlertAt: { type: ["string", "null"] },
           lastMonthlyReportAt: { type: ["string", "null"] },
+          avatarKey: { type: ["string", "null"] },
+          inactivityWarnedAt: { type: ["string", "null"] },
         },
       },
     ],
@@ -223,8 +245,26 @@ export class Account extends Model {
    * configured, not to report usage.
    */
   lastOverageAlertThreshold!: number | null;
+  /**
+   * Last plan limit alert sent to the owners, in the billing period holding
+   * `lastPlanLimitAlertAt`, null when none was. Unlike the overage alert, it is
+   * sent again every period: a flat-rate plan rejects builds again every time
+   * it runs out.
+   */
+  lastPlanLimitAlertLevel!: PlanLimitAlertLevel | null;
+  lastPlanLimitAlertAt!: string | null;
   /** When the owners were last sent the monthly report. */
   lastMonthlyReportAt!: string | null;
+  /**
+   * S3 key of the avatar set on Argos, uploaded or picked up from the team's
+   * email domain. Wins over the one inferred from GitHub or GitLab.
+   */
+  avatarKey!: string | null;
+  /**
+   * When the owners were told the account is deleted for inactivity. A later
+   * activity outdates it: the account is then warned again before deletion.
+   */
+  inactivityWarnedAt!: string | null;
 
   override $formatDatabaseJson(json: Pojo) {
     json = super.$formatDatabaseJson(json);
@@ -416,7 +456,7 @@ export class Account extends Model {
       .joinRelated("plan")
       .whereIn("subscriptions.accountId", accountIdsNeedingSubscriptions)
       .whereRaw("?? < now()", "subscriptions.startDate")
-      .whereIn("subscriptions.status", ["active", "trialing", "past_due"])
+      .whereIn("subscriptions.status", RUNNING_SUBSCRIPTION_STATUSES)
       .where((query) =>
         query
           .whereNull("subscriptions.endDate")
@@ -498,7 +538,7 @@ export class Account extends Model {
       const subscription = await Subscription.query()
         .where("accountId", this.id)
         .whereRaw("?? < now()", "startDate")
-        .whereIn("status", ["active", "trialing", "past_due"])
+        .whereIn("status", RUNNING_SUBSCRIPTION_STATUSES)
         .where((query) =>
           query.whereNull("endDate").orWhereRaw("?? >= now()", "endDate"),
         )
@@ -628,6 +668,30 @@ export class Account extends Model {
       return screenshots.all / includedScreenshots;
     });
 
+    // Billing counts a build once it is finalized, so the limits also count
+    // what the builds still open hold: a build that never finishes would
+    // otherwise store screenshots no limit ever sees.
+    const getCurrentPeriodOpenUploads = memoize(async () => {
+      const startDate = await getCurrentPeriodStartDate();
+      return this.$getOpenUploadCountSince(startDate);
+    });
+
+    const getCapacityConsumptionRatio = memoize(async () => {
+      const [screenshots, openUploads, includedScreenshots] = await Promise.all(
+        [
+          getCurrentPeriodScreenshots(),
+          getCurrentPeriodOpenUploads(),
+          getIncludedScreenshots(),
+        ],
+      );
+
+      if (includedScreenshots === 0) {
+        return 1;
+      }
+
+      return (screenshots.all + openUploads.all) / includedScreenshots;
+    });
+
     const getSubscriptionStatus = memoize(async () => {
       // Both fast paths skip the subscription queries entirely, so they answer
       // from the account alone.
@@ -669,7 +733,7 @@ export class Account extends Model {
       const [usageBased, consumptionRatio, activeSubscription] =
         await Promise.all([
           checkIsUsageBasedPlan(),
-          getCurrentPeriodConsumptionRatio(),
+          getCapacityConsumptionRatio(),
           getActiveSubscription(),
         ]);
 
@@ -685,51 +749,70 @@ export class Account extends Model {
         // then we are never out of capacity
         return null;
       }
-      return consumptionRatio > 1.1 ? "flat-rate" : null;
+      return consumptionRatio > FLAT_RATE_MAX_CONSUMPTION_RATIO
+        ? "flat-rate"
+        : null;
     });
 
-    const getAdditionalScreenshotCost: AccountSubscriptionManager["getAdditionalScreenshotCost"] =
-      memoize(async (options) => {
-        const [usageBased, subscription, periodScreenshots] = await Promise.all(
-          [
-            checkIsUsageBasedPlan(),
-            getActiveSubscription(),
-            getCurrentPeriodScreenshots(options),
-          ],
-        );
+    const computeAdditionalScreenshotCost = async (screenshots: {
+      neutral: number;
+      storybook: number;
+    }) => {
+      const [usageBased, subscription] = await Promise.all([
+        checkIsUsageBasedPlan(),
+        getActiveSubscription(),
+      ]);
 
-        // For non-usage based plans, there is no additional cost.
-        if (!usageBased) {
-          return 0;
-        }
+      // For non-usage based plans, there is no additional cost.
+      if (!usageBased) {
+        return 0;
+      }
 
-        invariant(
-          subscription,
-          "There should be an active subscription for usage based plans",
-        );
+      invariant(
+        subscription,
+        "There should be an active subscription for usage based plans",
+      );
 
-        if (subscription.includedScreenshots === null) {
-          return 0;
-        }
+      if (subscription.includedScreenshots === null) {
+        return 0;
+      }
 
-        const price = {
-          neutral: subscription.additionalScreenshotPrice ?? 0,
-          storybook:
-            subscription.additionalStorybookScreenshotPrice ??
-            subscription.additionalScreenshotPrice ??
-            0,
-        };
+      const price = {
+        neutral: subscription.additionalScreenshotPrice ?? 0,
+        storybook:
+          subscription.additionalStorybookScreenshotPrice ??
+          subscription.additionalScreenshotPrice ??
+          0,
+      };
 
-        const additional = computeAdditionalScreenshots({
-          ...periodScreenshots,
-          included: subscription.includedScreenshots,
-        });
-
-        return (
-          additional.neutral * price.neutral +
-          additional.storybook * price.storybook
-        );
+      const additional = computeAdditionalScreenshots({
+        ...screenshots,
+        included: subscription.includedScreenshots,
       });
+
+      return (
+        additional.neutral * price.neutral +
+        additional.storybook * price.storybook
+      );
+    };
+
+    const getAdditionalScreenshotCost: AccountSubscriptionManager["getAdditionalScreenshotCost"] =
+      memoize(async (options) =>
+        computeAdditionalScreenshotCost(
+          await getCurrentPeriodScreenshots(options),
+        ),
+      );
+
+    const getProjectedAdditionalScreenshotCost = memoize(async () => {
+      const [screenshots, openUploads] = await Promise.all([
+        getCurrentPeriodScreenshots(),
+        getCurrentPeriodOpenUploads(),
+      ]);
+      return computeAdditionalScreenshotCost({
+        neutral: screenshots.neutral + openUploads.all - openUploads.storybook,
+        storybook: screenshots.storybook + openUploads.storybook,
+      });
+    });
 
     const checkCanExtendTrial = memoize(async () => {
       // Check if there is exactly one trial expired subscription
@@ -755,6 +838,7 @@ export class Account extends Model {
       getIncludedScreenshots,
       getSubscriptionStatus,
       getAdditionalScreenshotCost,
+      getProjectedAdditionalScreenshotCost,
       checkCanExtendTrial,
     };
 
@@ -776,12 +860,16 @@ export class Account extends Model {
         ),
       )
       .leftJoinRelated("project")
-      .where("screenshot_buckets.createdAt", ">=", from.toISOString())
+      .whereRaw(`${bucketBilledAt("screenshot_buckets")} >= ?`, [
+        from.toISOString(),
+      ])
       .where("project.accountId", this.id)
       .first();
 
     if (to !== "now") {
-      query.where("screenshot_buckets.createdAt", "<", to.toISOString());
+      query.whereRaw(`${bucketBilledAt("screenshot_buckets")} < ?`, [
+        to.toISOString(),
+      ]);
     }
 
     if (options?.projectId) {
@@ -803,6 +891,28 @@ export class Account extends Model {
     const all = buckets + media.units;
     const neutral = all - storybook;
     return { all, neutral, storybook, media };
+  }
+
+  /**
+   * Screenshots stored since `from` by builds not finalized yet, dated by
+   * their last upload so a build opened earlier and filled now counts now.
+   */
+  async $getOpenUploadCountSince(
+    from: Date,
+  ): Promise<{ all: number; storybook: number }> {
+    const result = await ScreenshotBucket.query()
+      .sum("screenshot_buckets.uploadedScreenshotCount as all")
+      .sum("screenshot_buckets.uploadedStorybookScreenshotCount as storybook")
+      .joinRelated("project")
+      .where("project.accountId", this.id)
+      .where("screenshot_buckets.complete", false)
+      .where("screenshot_buckets.lastUploadAt", ">=", from.toISOString())
+      .first()
+      .castTo<{ all: string | null; storybook: string | null } | undefined>();
+    return {
+      all: result?.all ? Number(result.all) : 0,
+      storybook: result?.storybook ? Number(result.storybook) : 0,
+    };
   }
 
   /**
@@ -854,14 +964,16 @@ export class Account extends Model {
 
   static async getPermissions(
     account: Account,
-    user: User | null,
-    options?: GetPermissionsOptions,
+    auth: AuthViewer | null,
   ): Promise<AccountPermission[]> {
     switch (account.type) {
       case "user":
-        return User.getPermissions(account.userId as string, user);
+        return User.getPermissions(
+          account.userId as string,
+          auth?.user ?? null,
+        );
       case "team":
-        return Team.getPermissions(account.teamId as string, user, options);
+        return Team.getPermissions(account.teamId as string, auth);
       default:
         assertNever(account.type);
     }
@@ -871,19 +983,26 @@ export class Account extends Model {
    * Get the owner ids associated with the account.
    */
   async $getOwnerIds(): Promise<string[]> {
+    return this.$getUserIdsWithPermission("admin");
+  }
+
+  /**
+   * Get the ids of the users granted `permission` on the account: its user, or
+   * the team members whose role grants it.
+   */
+  async $getUserIdsWithPermission(
+    permission: AccountPermission,
+  ): Promise<string[]> {
     if (this.userId && !this.teamId) {
       return [this.userId];
     }
     if (this.teamId && !this.userId) {
-      return Team.getOwnerIds(this.teamId);
+      return Team.getUserIdsWithPermission(this.teamId, permission);
     }
     throw new Error("Incoherent account type");
   }
 
-  async $getPermissions(
-    user: User | null,
-    options?: GetPermissionsOptions,
-  ): Promise<AccountPermission[]> {
-    return Account.getPermissions(this, user, options);
+  async $getPermissions(auth: AuthViewer | null): Promise<AccountPermission[]> {
+    return Account.getPermissions(this, auth);
   }
 }

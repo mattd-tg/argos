@@ -1,6 +1,6 @@
 import type { RelationMappings } from "objection";
 
-import { SHA1_REGEX } from "@/util/validation";
+import { GIT_COMMIT_SHA_REGEX } from "@/util/validation";
 
 import { Model } from "../util/model";
 import { timestampsSchema } from "../util/schemas";
@@ -19,7 +19,7 @@ export class ScreenshotBucket extends Model {
         required: ["name", "commit", "branch", "complete", "valid"],
         properties: {
           name: { type: "string" },
-          commit: { type: "string", pattern: SHA1_REGEX.source },
+          commit: { type: "string", pattern: GIT_COMMIT_SHA_REGEX.source },
           branch: { type: "string" },
           projectId: { type: "string" },
           screenshotCount: {
@@ -30,6 +30,10 @@ export class ScreenshotBucket extends Model {
           },
           mode: { type: "string", enum: ["ci", "monitoring"] },
           complete: { type: "boolean" },
+          completedAt: { type: ["string", "null"] },
+          uploadedScreenshotCount: { type: "integer", minimum: 0 },
+          uploadedStorybookScreenshotCount: { type: "integer", minimum: 0 },
+          lastUploadAt: { type: ["string", "null"] },
           valid: { type: "boolean" },
         },
       },
@@ -77,6 +81,22 @@ export class ScreenshotBucket extends Model {
   complete!: boolean;
 
   /**
+   * When the bucket was completed. Null until then, and on buckets completed
+   * before it was recorded: see `bucketBilledAt`.
+   */
+  completedAt!: string | null;
+
+  /**
+   * Screenshots stored so far, Storybook ones included, and when the last ones
+   * arrived. Billing reads `screenshotCount`, set when the build is finalized;
+   * the plan and spend limits also read these while the bucket is open, see
+   * `Account.$getOpenUploadCountSince`.
+   */
+  uploadedScreenshotCount!: number;
+  uploadedStorybookScreenshotCount!: number;
+  lastUploadAt!: string | null;
+
+  /**
    * True if the bucket is valid.
    * A bucket is considered valid if it's created from a "passed" test suite.
    */
@@ -116,4 +136,16 @@ export class ScreenshotBucket extends Model {
  */
 export function clampedStorybookCount(alias: "sb" | "screenshot_buckets") {
   return `least(coalesce(${alias}."storybookScreenshotCount", 0), coalesce(${alias}."screenshotCount", 0))`;
+}
+
+/**
+ * When a bucket counts towards its account's usage: when it was completed, so
+ * a build opened before a billing period ends and finished after it is billed
+ * in the period it finished. Buckets completed before `completedAt` existed
+ * stay in the period of their creation, where they were billed.
+ *
+ * `screenshot_buckets_projectid_billedat_index` indexes this exact expression.
+ */
+export function bucketBilledAt(alias: "sb" | "screenshot_buckets") {
+  return `coalesce(${alias}."completedAt", ${alias}."createdAt")`;
 }

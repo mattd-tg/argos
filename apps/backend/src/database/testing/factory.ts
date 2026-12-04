@@ -1,11 +1,19 @@
 import { randomBytes } from "node:crypto";
-import { addMonths, startOfDay } from "@argos/util/date";
+import {
+  PROJECT_TOKEN_PERMISSION_LIST,
+  type ProjectTokenPermission,
+} from "@argos/schemas/project-token";
+import { addDays, addMonths, startOfDay } from "@argos/util/date";
+import { invariant } from "@argos/util/invariant";
 import type * as Bolt from "@slack/bolt";
 import { FactoryGirl, ModelAdapter } from "factory-girl-ts";
 import type { Model, ModelClass, PartialModelObject } from "objection";
 
+import { generateWebhookSecret } from "@/webhook/request";
+
 import * as models from "../models";
 import { hashToken } from "../services/crypto";
+import { insertProjectToken } from "../services/project-token";
 
 class ObjectionAdapter<
   TEntity extends Model,
@@ -277,6 +285,18 @@ export const TeamDomain = defineFactory(models.TeamDomain, () => ({
   domain: FactoryGirl.sequence("teamDomain.domain", (n) => `domain-${n}.com`),
 }));
 
+export const TeamInvite = defineFactory(models.TeamInvite, () => ({
+  teamId: Team.associate("id") as unknown as string,
+  email: FactoryGirl.sequence(
+    "teamInvite.email",
+    (n) => `invite-${n}@email.com`,
+  ),
+  secret: models.TeamInvite.generateSecret(),
+  userLevel: "member" as const,
+  invitedById: User.associate("id") as unknown as string,
+  expiresAt: addDays(new Date(), 1).toISOString(),
+}));
+
 export const ScreenshotDiff = defineFactory(models.ScreenshotDiff, () => ({
   buildId: Build.associate("id") as unknown as string,
   baseScreenshotId: Screenshot.associate("id") as unknown as string,
@@ -418,6 +438,32 @@ export const DiscordWebhook = defineFactory(models.DiscordWebhook, () => ({
   connectedAt: new Date().toISOString(),
 }));
 
+export const Webhook = defineFactory(models.Webhook, () => ({
+  accountId: TeamAccount.associate("id") as unknown as string,
+  url: FactoryGirl.sequence(
+    "webhook.url",
+    (n) => `https://hooks.example.com/argos/${n}`,
+  ),
+  secret: generateWebhookSecret(),
+  events: ["build.completed" as const],
+  allProjects: true,
+}));
+
+export const ProjectEvent = defineFactory(models.ProjectEvent, () => ({
+  projectId: Project.associate("id") as unknown as string,
+  name: "build.completed" as const,
+  data: { build: { id: "1" } },
+}));
+
+export const WebhookDelivery = defineFactory(models.WebhookDelivery, () => ({
+  webhookId: Webhook.associate("id") as unknown as string,
+  eventId: ProjectEvent.associate("id") as unknown as string,
+  jobStatus: "complete" as const,
+  attempts: 1,
+  conclusion: "success" as const,
+  responseStatus: 200,
+}));
+
 export const AutomationRule = defineFactory(models.AutomationRule, () => ({
   active: true,
   name: FactoryGirl.sequence("automationRule.name", (n) => `rule-${n}`),
@@ -519,3 +565,27 @@ export const PullRequest = defineFactory(models.GithubPullRequest, () => ({
   date: new Date().toISOString(),
   githubRepositoryId: GithubRepository.associate("id") as unknown as string,
 }));
+
+/**
+ * Create a token linked to projects of a same account, with every permission
+ * unless told otherwise. Returns the model and the value to send as a bearer.
+ */
+export async function createProjectToken(attributes: {
+  projects: models.Project[];
+  token?: string;
+  permissions?: ProjectTokenPermission[];
+  expireAt?: string | null;
+}) {
+  const [project] = attributes.projects;
+  invariant(project, "A project token needs a project");
+  const token = attributes.token ?? models.ProjectToken.generateToken();
+  const projectToken = await insertProjectToken({
+    accountId: project.accountId,
+    name: "Test token",
+    token,
+    permissions: attributes.permissions ?? PROJECT_TOKEN_PERMISSION_LIST,
+    projectIds: attributes.projects.map((project) => project.id),
+    expireAt: attributes.expireAt ?? null,
+  });
+  return { projectToken, token };
+}

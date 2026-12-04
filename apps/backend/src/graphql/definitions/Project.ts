@@ -4,6 +4,7 @@ import { assertNever } from "@argos/util/assertNever";
 import { invariant } from "@argos/util/invariant";
 import gqlTag from "graphql-tag";
 
+import type { AuthSessionPayload } from "@/auth/payload";
 import { isUniqueViolationError } from "@/database/error";
 import {
   Account,
@@ -16,7 +17,6 @@ import {
   Project,
   ProjectDomain,
   Screenshot,
-  User,
 } from "@/database/models";
 import {
   getProjectBuildNames,
@@ -81,6 +81,7 @@ import {
   IResolvers,
 } from "../__generated__/resolver-types";
 import type { Context } from "../context";
+import { assertTeamAuthMethodSatisfied } from "../services/account";
 import { deleteProject, getAdminProject } from "../services/project";
 import { primeActiveTestMetrics } from "../services/test";
 import {
@@ -90,6 +91,7 @@ import {
   toGraphQLError,
   unauthenticated,
 } from "../util";
+import { fromGraphQLDiffConfigInput } from "./DiffConfig";
 import { paginateResult } from "./PageInfo";
 
 const { gql } = gqlTag;
@@ -209,7 +211,6 @@ export const typeDefs = gql`
   type Project implements Node {
     id: ID!
     name: String!
-    token: String
     "Total number of builds for this project"
     buildsCount: Int!
     "Builds associated to the project"
@@ -254,10 +255,12 @@ export const typeDefs = gql`
     deploymentProductionBranchGlob: String!
     "Glob pattern for production deployment branches edited by the user"
     customDeploymentProductionBranchGlob: String
-    "Whether deployments are accessible"
+    "Whether Argos serves the deployments it hosts. Deployments hosted elsewhere are not affected."
     deploymentEnabled: Boolean!
     "Deployment authentication policy"
     deploymentAuth: DeploymentAuth!
+    "Whether deployments are reported to GitHub as GitHub deployments"
+    githubDeploymentEnabled: Boolean!
     "Check if the project is public or not"
     public: Boolean!
     "Override repository's Github privacy"
@@ -288,6 +291,8 @@ export const typeDefs = gql`
     defaultUserLevel: ProjectUserLevel
     "Ignore feature configuration"
     ignoreConfig: IgnoreConfig!
+    "How the project's screenshots are compared, unless the SDK sets it"
+    diffConfig: DiffConfig!
     "Changes currently ignored in this project, most recently ignored first by default"
     ignoredChanges(
       after: Int = 0
@@ -314,7 +319,7 @@ export const typeDefs = gql`
   enum CustomDomainsAvailability {
     "Usable now"
     available
-    "The team has no active subscription — subscribing unlocks it"
+    "The team has no active subscription: subscribing unlocks it"
     requires_subscription
     "The plan does not include it and cannot be changed without us"
     requires_contact
@@ -397,8 +402,11 @@ export const typeDefs = gql`
     awaitingReviewStatus: AwaitingReviewStatus
     defaultUserLevel: ProjectUserLevel
     ignoreConfig: IgnoreConfigInput
+    "null restores the default"
+    diffConfig: DiffConfigInput
     deploymentEnabled: Boolean
     deploymentAuth: DeploymentAuth
+    githubDeploymentEnabled: Boolean
     githubActionsOidcEnabled: Boolean
     tokenlessAuthEnabled: Boolean
   }
@@ -481,8 +489,6 @@ export const typeDefs = gql`
     importGitlabProject(input: ImportGitlabProjectInput!): Project!
     "Update Project"
     updateProject(input: UpdateProjectInput!): Project!
-    "Regenerate project token"
-    regenerateProjectToken(id: ID!): Project!
     "Link GitHub Repository"
     linkGithubRepository(input: LinkGithubRepositoryInput!): Project!
     "Unlink GitHub Repository"
@@ -491,11 +497,11 @@ export const typeDefs = gql`
     linkGitlabProject(input: LinkGitlabProjectInput!): Project!
     "Unlink Gitlab Project"
     unlinkGitlabProject(input: UnlinkGitlabProjectInput!): Project!
-    "Import a Cursor Origin repository as a new project"
+    "Import a Grok Origin repository as a new project"
     importOriginProject(input: ImportOriginProjectInput!): Project!
-    "Link a Cursor Origin repository to a project"
+    "Link a Grok Origin repository to a project"
     linkOriginRepository(input: LinkOriginRepositoryInput!): Project!
-    "Unlink the Cursor Origin repository of a project"
+    "Unlink the Grok Origin repository of a project"
     unlinkOriginRepository(input: UnlinkOriginRepositoryInput!): Project!
     "Transfer Project to another account"
     transferProject(input: TransferProjectInput!): Project!
@@ -525,8 +531,7 @@ export const typeDefs = gql`
 
 async function importGithubProject(props: {
   accountSlug: string;
-  creator: User;
-  creatorAccount: Account;
+  creator: AuthSessionPayload;
   repo: string;
   owner: string;
   installationId: string;
@@ -546,7 +551,7 @@ async function importGithubProject(props: {
     .throwIfNotFound();
 
   const canUseInstallation = await checkUserCanUseInstallation({
-    userAccount: props.creatorAccount,
+    userAccount: props.creator.account,
     installation,
     account,
   });
@@ -577,7 +582,7 @@ async function importGithubProject(props: {
 
   await notifyProjectCreation({
     project,
-    email: props.creator.email,
+    email: props.creator.user.email,
     account,
     source: "GitHub",
   });
@@ -595,7 +600,6 @@ const getOrCreateGitlabProject = async (props: {
   invariant(client, "Gitlab client not found");
 
   const glProject = await client.Projects.show(Number(props.gitlabProjectId));
-  invariant(glProject, "GitLab Project not found");
 
   if (!("default_branch" in glProject)) {
     throw badUserInput(
@@ -627,7 +631,7 @@ const getOrCreateGitlabProject = async (props: {
 
 const importGitlabProject = async (props: {
   accountSlug: string;
-  creator: User;
+  creator: AuthSessionPayload;
   gitlabProjectId: string;
 }) => {
   const account = await Account.query()
@@ -659,7 +663,7 @@ const importGitlabProject = async (props: {
 
   await notifyProjectCreation({
     project,
-    email: props.creator.email,
+    email: props.creator.user.email,
     account,
     source: "GitLab",
   });
@@ -677,23 +681,23 @@ async function getAccountOriginRepository(props: {
   originRepositoryId: string;
 }): Promise<OriginRepository> {
   if (!props.account.originInstallationId) {
-    throw badUserInput("The account has no Cursor Origin installation");
+    throw badUserInput("The account has no Grok Origin installation");
   }
   if (!isValidPgBigInt(props.originRepositoryId)) {
-    throw badUserInput("Cursor Origin repository not found");
+    throw badUserInput("Grok Origin repository not found");
   }
   const repository = await OriginRepository.query()
     .findById(props.originRepositoryId)
     .where({ originInstallationId: props.account.originInstallationId });
   if (!repository) {
-    throw badUserInput("Cursor Origin repository not found");
+    throw badUserInput("Grok Origin repository not found");
   }
   return repository;
 }
 
 const importOriginProject = async (props: {
   accountSlug: string;
-  creator: User;
+  creator: AuthSessionPayload;
   originRepositoryId: string;
 }) => {
   const account = await Account.query()
@@ -723,9 +727,9 @@ const importOriginProject = async (props: {
 
   await notifyProjectCreation({
     project,
-    email: props.creator.email,
+    email: props.creator.user.email,
     account,
-    source: "Cursor Origin",
+    source: "Grok Origin",
   });
 
   return project;
@@ -824,18 +828,9 @@ export const resolvers: IResolvers = {
     buildsCount: async (project, _args, ctx) => {
       return ctx.loaders.ProjectBuildsCountByProjectId.load(project.id);
     },
+    diffConfig: (project) => project.$getDiffConfig(),
     ignoreConfig: (project) => {
       return project.$getIgnoreConfig();
-    },
-    token: async (project, _args, ctx) => {
-      if (!ctx.auth) {
-        return null;
-      }
-      const permissions = await project.$getPermissions(ctx.auth.user);
-      if (!permissions.includes("review")) {
-        return null;
-      }
-      return project.token;
     },
     latestAutoApprovedBuild: async (project) => {
       const latestAutoApprovedBuild = await Build.query()
@@ -852,9 +847,6 @@ export const resolvers: IResolvers = {
       return ctx.loaders.LatestProjectBuild.load(project.id);
     },
     latestProductionDeployment: async (project, _args, ctx) => {
-      if (!project.deploymentEnabled) {
-        return null;
-      }
       return ctx.loaders.LatestProductionDeploymentByProject.load(project.id);
     },
     builds: async (project, { first, after, filters }) => {
@@ -961,13 +953,17 @@ export const resolvers: IResolvers = {
       return paginateResult({ result, first, after });
     },
     deployments: async (project, { first, after }) => {
-      const result = await Deployment.query()
+      const query = Deployment.query()
         .where("projectId", project.id)
         .orderBy([
           { column: "createdAt", order: "desc" },
           { column: "id", order: "desc" },
-        ])
-        .range(after, after + first - 1);
+        ]);
+      // Argos no longer serves the deployments it hosts.
+      if (!project.deploymentEnabled) {
+        query.whereNotNull("externalUrl");
+      }
+      const result = await query.range(after, after + first - 1);
 
       return paginateResult({ result, first, after });
     },
@@ -994,7 +990,7 @@ export const resolvers: IResolvers = {
       return availability as ICustomDomainsAvailability;
     },
     permissions: async (project, _args, ctx) => {
-      const permissions = await project.$getPermissions(ctx.auth?.user ?? null);
+      const permissions = await project.$getPermissions(ctx.auth);
       return permissions as IProjectPermission[];
     },
     account: async (project, _args, ctx) => {
@@ -1006,7 +1002,7 @@ export const resolvers: IResolvers = {
       if (!project.githubRepositoryId) {
         return null;
       }
-      const permissions = await project.$getPermissions(ctx.auth?.user ?? null);
+      const permissions = await project.$getPermissions(ctx.auth);
       if (!permissions.includes("view_settings")) {
         return null;
       }
@@ -1132,9 +1128,12 @@ export const resolvers: IResolvers = {
 
       ctx.loaders.Project.prime(project.id, project);
 
-      const permissions = await project.$getPermissions(ctx.auth?.user ?? null);
+      const permissions = await project.$getPermissions(ctx.auth);
 
       if (!permissions.includes("view")) {
+        const account = await ctx.loaders.Account.load(project.accountId);
+        invariant(account, "Account not found");
+        await assertTeamAuthMethodSatisfied(account, ctx.auth);
         return null;
       }
 
@@ -1155,9 +1154,12 @@ export const resolvers: IResolvers = {
 
       ctx.loaders.Project.prime(project.id, project);
 
-      const permissions = await project.$getPermissions(ctx.auth?.user ?? null);
+      const permissions = await project.$getPermissions(ctx.auth);
 
       if (!permissions.includes("view")) {
+        const account = await ctx.loaders.Account.load(project.accountId);
+        invariant(account, "Account not found");
+        await assertTeamAuthMethodSatisfied(account, ctx.auth);
         return null;
       }
 
@@ -1192,7 +1194,7 @@ export const resolvers: IResolvers = {
       try {
         return await createProjectService({
           account,
-          user: ctx.auth.user,
+          auth: ctx.auth,
           name: args.input.name,
           source: null,
         });
@@ -1220,8 +1222,7 @@ export const resolvers: IResolvers = {
         accountSlug: args.input.accountSlug,
         repo: args.input.repo,
         owner: args.input.owner,
-        creator: ctx.auth.user,
-        creatorAccount: ctx.auth.account,
+        creator: ctx.auth,
         installationId: args.input.installationId,
       });
     },
@@ -1235,7 +1236,7 @@ export const resolvers: IResolvers = {
       return importOriginProject({
         accountSlug: args.input.accountSlug,
         originRepositoryId: args.input.originRepositoryId,
-        creator: ctx.auth.user,
+        creator: ctx.auth,
       });
     },
     importGitlabProject: async (_root, args, ctx) => {
@@ -1245,7 +1246,7 @@ export const resolvers: IResolvers = {
       return importGitlabProject({
         accountSlug: args.input.accountSlug,
         gitlabProjectId: args.input.gitlabProjectId,
-        creator: ctx.auth.user,
+        creator: ctx.auth,
       });
     },
     updateProject: async (_root, args, ctx) => {
@@ -1257,7 +1258,7 @@ export const resolvers: IResolvers = {
         // Shared with the REST API — same admin check, same validation.
         return await updateProjectService({
           project,
-          user: ctx.auth.user,
+          auth: ctx.auth,
           input: {
             name: args.input.name ?? undefined,
             defaultBaseBranch: args.input.defaultBaseBranch,
@@ -1278,10 +1279,15 @@ export const resolvers: IResolvers = {
                       autoIgnore: args.input.ignoreConfig.autoIgnore ?? null,
                     }
                   : null,
+            diffConfig:
+              args.input.diffConfig &&
+              fromGraphQLDiffConfigInput(args.input.diffConfig),
             deploymentEnabled: args.input.deploymentEnabled ?? undefined,
             deploymentAuth: args.input.deploymentAuth
               ? fromGraphQLDeploymentAuth(args.input.deploymentAuth)
               : undefined,
+            githubDeploymentEnabled:
+              args.input.githubDeploymentEnabled ?? undefined,
             githubActionsOidcEnabled:
               args.input.githubActionsOidcEnabled ?? undefined,
             tokenlessAuthEnabled: args.input.tokenlessAuthEnabled ?? undefined,
@@ -1298,11 +1304,8 @@ export const resolvers: IResolvers = {
 
       const project = await getAdminProject({
         id: args.input.projectId,
-        user: ctx.auth.user,
-        withGraphFetched: "account",
-      });
-
-      invariant(project.account, "account not fetched");
+        auth: ctx.auth,
+      }).then((project) => project.$fetchGraph("account"));
 
       const installation = await GithubInstallation.query()
         .findOne({ githubId: args.input.installationId })
@@ -1336,7 +1339,7 @@ export const resolvers: IResolvers = {
     unlinkGithubRepository: async (_root, args, ctx) => {
       const project = await getAdminProject({
         id: args.input.projectId,
-        user: ctx.auth?.user,
+        auth: ctx.auth,
       });
 
       return project.$query().patchAndFetch({
@@ -1350,11 +1353,9 @@ export const resolvers: IResolvers = {
 
       const project = await getAdminProject({
         id: args.input.projectId,
-        user: ctx.auth.user,
-        withGraphFetched: "account",
-      });
+        auth: ctx.auth,
+      }).then((project) => project.$fetchGraph("account"));
 
-      invariant(project.account, "account not fetched");
       invariant(
         project.account.gitlabAccessToken,
         "Gitlab access token is missing",
@@ -1374,7 +1375,7 @@ export const resolvers: IResolvers = {
     unlinkGitlabProject: async (_root, args, ctx) => {
       const project = await getAdminProject({
         id: args.input.projectId,
-        user: ctx.auth?.user,
+        auth: ctx.auth,
       });
 
       return project.$query().patchAndFetch({
@@ -1391,11 +1392,8 @@ export const resolvers: IResolvers = {
 
       const project = await getAdminProject({
         id: args.input.projectId,
-        user: ctx.auth.user,
-        withGraphFetched: "account",
-      });
-
-      invariant(project.account, "account not fetched");
+        auth: ctx.auth,
+      }).then((project) => project.$fetchGraph("account"));
 
       const repository = await getAccountOriginRepository({
         account: project.account,
@@ -1411,7 +1409,7 @@ export const resolvers: IResolvers = {
     unlinkOriginRepository: async (_root, args, ctx) => {
       const project = await getAdminProject({
         id: args.input.projectId,
-        user: ctx.auth?.user,
+        auth: ctx.auth,
       });
 
       return project.$query().patchAndFetch({
@@ -1431,7 +1429,7 @@ export const resolvers: IResolvers = {
         // move, same name validation.
         return await transferProjectService({
           project,
-          user: ctx.auth.user,
+          auth: ctx.auth,
           targetAccount,
           name: args.input.name,
         });
@@ -1448,7 +1446,7 @@ export const resolvers: IResolvers = {
       if (!project) {
         return true;
       }
-      await deleteProject({ id: args.id, user: ctx.auth?.user });
+      await deleteProject({ id: args.id, auth: ctx.auth });
       return true;
     },
     updateProjectPrComment: async (_root, args, ctx) => {
@@ -1457,7 +1455,7 @@ export const resolvers: IResolvers = {
       }
       const project = await getAdminProject({
         id: args.input.projectId,
-        user: ctx.auth.user,
+        auth: ctx.auth,
       });
 
       return project
@@ -1473,7 +1471,7 @@ export const resolvers: IResolvers = {
         // Shared with the REST API — same admin check, same idempotence.
         return await addOrUpdateProjectContributor({
           project,
-          user: ctx.auth.user,
+          auth: ctx.auth,
           userAccountId: args.input.userAccountId,
           level: args.input.level,
         });
@@ -1484,7 +1482,7 @@ export const resolvers: IResolvers = {
     updateProjectDomain: async (_root, args, ctx) => {
       const project = await getAdminProject({
         id: args.input.projectId,
-        user: ctx.auth?.user,
+        auth: ctx.auth,
       });
 
       let result;
@@ -1536,7 +1534,7 @@ export const resolvers: IResolvers = {
     addProjectCustomDomain: async (_root, args, ctx) => {
       const project = await getAdminProject({
         id: args.input.projectId,
-        user: ctx.auth?.user,
+        auth: ctx.auth,
       });
 
       await assertCustomDomainsAccess(project, ctx);
@@ -1589,24 +1587,12 @@ export const resolvers: IResolvers = {
         // remove themselves.
         return await removeProjectContributor({
           project,
-          user: ctx.auth.user,
+          auth: ctx.auth,
           userAccountId: args.input.userAccountId,
         });
       } catch (error) {
         throw toGraphQLError(error);
       }
-    },
-    regenerateProjectToken: async (_root, args, ctx) => {
-      if (!ctx.auth) {
-        throw unauthenticated();
-      }
-      const project = await getAdminProject({
-        id: args.id,
-        user: ctx.auth.user,
-      });
-
-      const token = Project.generateToken();
-      return project.$query().patchAndFetch({ token });
     },
   },
 };
@@ -1623,7 +1609,7 @@ async function getAdminCustomDomain(
     .throwIfNotFound();
   const project = await getAdminProject({
     id: projectDomain.projectId,
-    user: ctx.auth?.user,
+    auth: ctx.auth,
   });
   return { project, projectDomain };
 }

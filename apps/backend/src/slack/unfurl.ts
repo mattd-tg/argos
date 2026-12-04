@@ -7,7 +7,7 @@ import { getBuildLabel } from "@/build/label";
 import { getStatsMessage } from "@/build/stats";
 import { Build, ScreenshotDiff, Test } from "@/database/models";
 import { getTestAllMetrics } from "@/metrics/test";
-import { getImageKitUrl, getPublicFileUrl } from "@/storage";
+import { getCdnUrl, getPublicFileUrl } from "@/storage";
 import { safeParseTestId } from "@/util/test-id";
 
 type BuildMatchParams = {
@@ -52,8 +52,6 @@ export async function unfurlBuild(
       : null,
   ]);
   invariant(status, "Status should be loaded");
-  invariant(build.project, "Project should be loaded");
-  invariant(build.project.account, "Account should be loaded");
 
   const screenshot =
     screenshotDiff?.compareScreenshot || screenshotDiff?.baseScreenshot;
@@ -62,13 +60,13 @@ export async function unfurlBuild(
       return null;
     }
     if (!screenshot.file) {
-      return getImageKitUrl(screenshot.s3Id);
+      return getCdnUrl(screenshot.s3Id);
     }
     return getPublicFileUrl(screenshot.file);
   })();
 
   const attachment: Bolt.types.MessageAttachment = {
-    title: `Build ${build.number} — ${build.name} — ${build.project.account.displayName}/${build.project.name}`,
+    title: `Build ${build.number} · ${build.name} · ${build.project.account.displayName}/${build.project.name}`,
     fields: [
       { title: "Status", value: getBuildLabel(build.type, status) },
       statsMessage ? { title: "Screenshots", value: statsMessage } : null,
@@ -121,9 +119,6 @@ export async function unfurlTest(
     return null;
   }
 
-  invariant(test.project, "Project should be loaded");
-  invariant(test.project.account, "Account should be loaded");
-
   const [metrics, latestDiff] = await Promise.all([
     getTestAllMetrics([test.id], { from: new Date(0) }).then(([m]) => m),
     ScreenshotDiff.query()
@@ -141,13 +136,13 @@ export async function unfurlTest(
       return null;
     }
     if (!screenshot.file) {
-      return getImageKitUrl(screenshot.s3Id);
+      return getCdnUrl(screenshot.s3Id);
     }
     return getPublicFileUrl(screenshot.file);
   })();
 
   const attachment: Bolt.types.MessageAttachment = {
-    title: `${test.name} — ${test.project.account.displayName}/${test.project.name}`,
+    title: `${test.name} · ${test.project.account.displayName}/${test.project.name}`,
     fields: [
       { title: "Flakiness", value: formatPercent(metrics.flakiness) },
       { title: "Stability", value: formatPercent(metrics.stability) },

@@ -29,12 +29,14 @@ import {
   OriginRepositoryList,
   type OriginRepository,
 } from "../OriginRepositoryList";
+import { TeamOwnersPopover } from "../Team/TeamOwnersPopover";
 
 const ConnectRepositoryQuery = graphql(`
   query ConnectRepository($accountSlug: String!) {
     account(slug: $accountSlug) {
       __typename
       id
+      slug
       gitlabAccessToken
       glNamespaces {
         edges {
@@ -371,9 +373,9 @@ export function ConnectRepository(props: ConnectRepositoryProps) {
   if (!account.permissions.includes(AccountPermission.Admin)) {
     return (
       <div>
-        You can't import a project in this team. Only team owners can import
-        projects. If you want to import a project, please contact your team
-        owner.
+        Only{" "}
+        <TeamOwnersPopover account={account}>team owners</TeamOwnersPopover> can
+        import projects into this team. Ask one to import yours.
       </div>
     );
   }
@@ -441,8 +443,8 @@ export function ConnectRepository(props: ConnectRepositoryProps) {
             className="text-center text-lg"
             style={{ textWrap: "balance" } as React.CSSProperties}
           >
-            To import a project from Cursor Origin, install the Argos app on
-            your Origin codebase first.
+            To import a project from Grok Origin, install the Argos app on your
+            Origin codebase first.
           </div>
           <div className="flex items-center justify-center gap-4">
             {account.originInstallUrl && (
@@ -539,7 +541,7 @@ export function ConnectRepository(props: ConnectRepositoryProps) {
               <OriginButton
                 onClick={() => setAndStoreProvider(GitProvider.Origin)}
               >
-                Cursor Origin
+                Grok Origin
               </OriginButton>
             )}
           </div>
@@ -583,7 +585,7 @@ export function ConnectRepository(props: ConnectRepositoryProps) {
               <OriginButton
                 onClick={() => setAndStoreProvider(GitProvider.Origin)}
               >
-                Continue with Cursor Origin
+                Continue with Grok Origin
               </OriginButton>
             )}
           </div>

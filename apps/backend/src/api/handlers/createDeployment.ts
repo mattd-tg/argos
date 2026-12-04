@@ -1,30 +1,41 @@
-import {
-  DeploymentEnvironmentSchema,
-  type DeploymentEnvironment,
-} from "@argos/schemas/deployment";
+import { DeploymentEnvironmentSchema } from "@argos/schemas/deployment";
 import { invariant } from "@argos/util/invariant";
-import { PutObjectCommand } from "@aws-sdk/client-s3";
-import { BatchGetCommand, BatchWriteCommand } from "@aws-sdk/lib-dynamodb";
-import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { minimatch } from "minimatch";
+import { BatchWriteCommand } from "@aws-sdk/lib-dynamodb";
 import pRetry from "p-retry";
 import { z } from "zod";
 import { ZodOpenApiOperationObject } from "zod-openapi";
 
-import config from "@/config";
-import type { Project } from "@/database/models";
 import { Deployment } from "@/database/models/Deployment";
 import { pushDeploymentNotification } from "@/deployment-notification";
+import {
+  assertDeploymentFileSizes,
+  getExistingHashes,
+  MAX_DEPLOYMENT_FILE_MB,
+  signDeploymentContentUpload,
+} from "@/deployment/content";
+import { getEnvironmentFromBranch } from "@/deployment/environment";
+import {
+  createExternalDeployment,
+  ExternalDeploymentUrlSchema,
+} from "@/deployment/external";
 import { generateDeploymentSlug } from "@/deployment/slug";
+import { trySendProjectEvent } from "@/event/send";
 import { getOrCreatePullRequest } from "@/github-pull-request/create";
 import { getDynamoDBClient, getTableName } from "@/storage/dynamodb";
-import { getS3Client } from "@/storage/s3";
 import { boom } from "@/util/error";
 
-import { assertAuthAttributes } from "../auth/project";
-import { GitBranchSchema, GitPRNumberSchema } from "../schema/primitives/git";
-import { Sha1HashSchema, Sha256HashSchema } from "../schema/primitives/sha";
+import { assertAuthCanDeploy } from "../auth/deployment";
+import { assertAuthPrHeadCommit } from "../auth/pr-head-commit";
+import { assertAuthAttributes, resolveAuthProject } from "../auth/project";
 import {
+  GitBranchSchema,
+  GitCommitShaSchema,
+  GitPRNumberSchema,
+} from "../schema/primitives/git";
+import { TokenProjectPath } from "../schema/primitives/project";
+import { Sha256HashSchema } from "../schema/primitives/sha";
+import {
+  forbidden,
   invalidParameters,
   serverError,
   unauthorized,
@@ -35,17 +46,24 @@ import { CreateAPIHandler } from "../util";
 const FileEntrySchema = z.object({
   path: z.string().min(1),
   hash: Sha256HashSchema,
-  size: z.number().int().positive(),
+  size: z
+    .number()
+    .int()
+    .nonnegative()
+    .meta({
+      description: `The size of the file in bytes, at most ${MAX_DEPLOYMENT_FILE_MB} MB. Argos accepts an upload of exactly this size.`,
+    }),
   contentType: z.string().min(1),
 });
 
 const RequestBodySchema = z.object({
-  commit: Sha1HashSchema.meta({ description: "The commit SHA" }),
+  project: TokenProjectPath,
+  commit: GitCommitShaSchema.meta({ description: "The commit SHA" }),
   branch: GitBranchSchema.meta({ description: "The branch name" }),
   prNumber: GitPRNumberSchema.nullish().meta({
     description: "The pull request number",
   }),
-  prHeadCommit: Sha1HashSchema.nullish().meta({
+  prHeadCommit: GitCommitShaSchema.nullish().meta({
     description:
       "The head commit of the pull request. When `commit` is a merge commit built for the pull request, such as the test-merge commit GitHub Actions checks out, the deployment status is reported on this commit, where the pull request shows it.",
   }),
@@ -53,16 +71,28 @@ const RequestBodySchema = z.object({
     description:
       "The deployment environment. When omitted, it is inferred from `branch`: branches matching the configured production-branch glob are treated as `production`; all others default to `preview`.",
   }),
-  files: z
-    .array(FileEntrySchema)
-    .min(1)
-    .meta({ description: "List of files to deploy" }),
+  files: z.array(FileEntrySchema).min(1).optional().meta({
+    description:
+      "The files Argos hosts and serves. Required unless `url` is set.",
+  }),
+  url: ExternalDeploymentUrlSchema.optional().meta({
+    description:
+      "The URL of a deployment hosted elsewhere, such as a Vercel or Netlify preview. The deployment is created `ready`, and the builds of the same commit link their screenshots to it. Required unless `files` is set.",
+  }),
 });
 
 const UploadFileSchema = z.object({
   path: z.string(),
   hash: z.string(),
-  uploadUrl: z.url(),
+  postUrl: z.url().meta({
+    description:
+      "Upload the file with a `multipart/form-data` POST to this URL: `fields` first, then the file in a `file` field. S3 refuses a file whose content doesn't hash to `hash`.",
+  }),
+  fields: z.record(z.string(), z.string()),
+  uploadUrl: z.url().meta({
+    deprecated: true,
+    description: "Deprecated. Use `postUrl` and `fields` instead.",
+  }),
 });
 
 const ResponseSchema = z.object({
@@ -74,9 +104,9 @@ export const createDeploymentOperation = {
   operationId: "createDeployment",
   summary: "Create a deployment",
   description:
-    "Create a deployment and receive signed upload URLs for the files Argos doesn't already store. Files already present (matched by content hash) are reused and omitted from `uploadFiles`. The environment is inferred from the branch when omitted.",
+    "Create a deployment hosted by Argos, or report one hosted elsewhere.\n\nWith `files`, Argos returns a signed upload for each file it doesn't already store. Files already present (matched by content hash) are reused and omitted from `uploadFiles`. Finalize the deployment once they are uploaded.\n\nWith `url`, the deployment is ready at once and `uploadFiles` is empty.\n\nThe environment is inferred from the branch when omitted.",
   tags: ["Deployments"],
-  security: projectTokenAuth,
+  security: projectTokenAuth(["deployments:write"]),
   requestBody: {
     content: {
       "application/json": {
@@ -95,78 +125,10 @@ export const createDeploymentOperation = {
     },
     "400": invalidParameters,
     "401": unauthorized,
+    "403": forbidden,
     "500": serverError,
   },
 } satisfies ZodOpenApiOperationObject;
-
-/**
- * Batch check which hashes already exist in the files table.
- */
-async function getExistingHashes(hashes: Set<string>): Promise<Set<string>> {
-  const hashesArray = Array.from(hashes);
-  const dynamo = getDynamoDBClient();
-  const tableName = getTableName("files");
-  const existing = new Set<string>();
-
-  // DynamoDB BatchGetItem supports max 100 keys per request
-  const batchSize = 100;
-  const batches = [];
-  for (let i = 0; i < hashesArray.length; i += batchSize) {
-    batches.push(hashesArray.slice(i, i + batchSize));
-  }
-
-  await Promise.all(
-    batches.map(async (batch) => {
-      try {
-        await pRetry(
-          async () => {
-            const request = batch.map((hash) => ({ content_hash: hash }));
-            const result = await dynamo.send(
-              new BatchGetCommand({
-                RequestItems: {
-                  [tableName]: {
-                    Keys: request,
-                    ProjectionExpression: "content_hash",
-                  },
-                },
-              }),
-            );
-
-            for (const item of result.Responses?.[tableName] ?? []) {
-              existing.add(item["content_hash"] as string);
-            }
-
-            const unprocessedKeys =
-              result.UnprocessedKeys?.[tableName]?.Keys ?? [];
-            if (unprocessedKeys.length > 0) {
-              batch = unprocessedKeys.map((key) => {
-                const contentHash = key["content_hash"];
-                invariant(
-                  typeof contentHash === "string",
-                  "Invalid content hash",
-                );
-                return contentHash;
-              });
-              throw new Error(
-                `DynamoDB returned ${unprocessedKeys.length} unprocessed file keys`,
-              );
-            }
-          },
-          {
-            retries: 5,
-          },
-        );
-      } catch {
-        throw boom(
-          500,
-          `Failed to read existing file hashes after retries (${batch.length} unprocessed keys remain)`,
-        );
-      }
-    }),
-  );
-
-  return existing;
-}
 
 /**
  * Write file entries to the deployment_files DynamoDB table.
@@ -235,22 +197,34 @@ export const createDeployment: CreateAPIHandler = ({ post }) => {
       throw boom(400, "Request body is required");
     }
 
+    const { files, url } = body;
+
+    if (files && url) {
+      throw boom(
+        400,
+        "`files` and `url` can't be used together. Send `files` to deploy on Argos, or `url` for a deployment hosted elsewhere.",
+      );
+    }
+
+    if (!files && !url) {
+      throw boom(
+        400,
+        "`files` or `url` is required. Send `files` to deploy on Argos, or `url` for a deployment hosted elsewhere.",
+      );
+    }
+
+    if (files) {
+      assertDeploymentFileSizes(files);
+    }
+
     const auth = await req.ctx.auth();
     assertAuthAttributes(auth, { sha: body.commit });
 
-    const project = auth.project;
-
-    const [pullRequest] = await Promise.all([
-      body.prNumber && project.githubRepositoryId
-        ? await getOrCreatePullRequest({
-            githubRepositoryId: project.githubRepositoryId,
-            number: body.prNumber,
-          })
-        : null,
-      project.$fetchGraph("account"),
-    ]);
-
-    invariant(project.account, "Account relation is not loaded");
+    const project = await resolveAuthProject(auth, body.project);
+    await assertAuthPrHeadCommit(auth, {
+      project,
+      prHeadCommit: body.prHeadCommit,
+    });
 
     const branch = body.branch;
     const environment =
@@ -260,19 +234,49 @@ export const createDeployment: CreateAPIHandler = ({ post }) => {
         branch,
       }));
 
-    // Create the deployment row in PostgreSQL
-    const deployment = await Deployment.query().insertAndFetch({
-      projectId: project.id,
-      status: "pending",
+    await assertAuthCanDeploy(auth, { project, environment, branch });
+
+    const [pullRequest, projectWithAccount] = await Promise.all([
+      body.prNumber && project.githubRepositoryId
+        ? getOrCreatePullRequest({
+            githubRepositoryId: project.githubRepositoryId,
+            number: body.prNumber,
+          })
+        : null,
+      project.$fetchGraph("account"),
+    ]);
+
+    const deploymentData = {
       environment,
       branch,
       commitSha: body.commit,
       prHeadCommit: body.prHeadCommit ?? null,
+      githubPullRequestId: pullRequest?.id ?? null,
+      authSource: auth.source,
+    };
+
+    if (url) {
+      const deployment = await createExternalDeployment({
+        ...deploymentData,
+        project: projectWithAccount,
+        url,
+      });
+      res.status(201).send({ deploymentId: deployment.id, uploadFiles: [] });
+      return;
+    }
+
+    invariant(files, "`files` is set when `url` is not");
+
+    // Create the deployment row in PostgreSQL
+    const deployment = await Deployment.query().insertAndFetch({
+      ...deploymentData,
+      projectId: project.id,
+      status: "pending",
       slug: generateDeploymentSlug({
-        accountSlug: project.account.slug,
+        accountSlug: projectWithAccount.account.slug,
         projectName: project.name,
       }),
-      githubPullRequestId: pullRequest?.id ?? null,
+      externalUrl: null,
     });
 
     await Promise.all([
@@ -281,17 +285,22 @@ export const createDeployment: CreateAPIHandler = ({ post }) => {
         deploymentId: deployment.id,
         type: "progress",
       }),
+      trySendProjectEvent({
+        name: "deployment.created",
+        deployment,
+        project: projectWithAccount,
+      }),
       // Insert all files into DynamoDB deployment_files table
-      writeDeploymentFiles(deployment.id, body.files),
+      writeDeploymentFiles(deployment.id, files),
     ]);
 
     // Check which files already exist in the files table
-    const uniqueHashes = new Set(body.files.map((f) => f.hash));
+    const uniqueHashes = new Set(files.map((f) => f.hash));
     const existingHashes = await getExistingHashes(uniqueHashes);
 
     // Deduplicate by hash for upload URLs
     const seenHashes = new Set<string>();
-    const filesToUpload = body.files.filter((f) => {
+    const filesToUpload = files.filter((f) => {
       if (existingHashes.has(f.hash)) {
         return false;
       }
@@ -302,26 +311,17 @@ export const createDeployment: CreateAPIHandler = ({ post }) => {
       return true;
     });
 
-    const s3 = getS3Client("us-east-1");
-    const bucketName = config.get("deployments.bucketName");
-
     const uploadFiles = await Promise.all(
-      filesToUpload.map(async (file) => {
-        const command = new PutObjectCommand({
-          Bucket: bucketName,
-          Key: `content/${file.hash}`,
-          ContentType: file.contentType,
-          CacheControl: "public, max-age=31536000, immutable",
-        });
-        const uploadUrl = await getSignedUrl(s3, command, {
-          expiresIn: 1800, // 30 minutes
-        });
-        return {
-          path: file.path,
+      filesToUpload.map(async (file) => ({
+        path: file.path,
+        hash: file.hash,
+        ...(await signDeploymentContentUpload({
+          deploymentId: deployment.id,
           hash: file.hash,
-          uploadUrl,
-        };
-      }),
+          size: file.size,
+          contentType: file.contentType,
+        })),
+      })),
     );
 
     res.status(201).send({
@@ -330,18 +330,3 @@ export const createDeployment: CreateAPIHandler = ({ post }) => {
     });
   });
 };
-
-/**
- * Get the default environment from the branch.
- */
-async function getEnvironmentFromBranch(args: {
-  project: Project;
-  branch: string;
-}): Promise<DeploymentEnvironment> {
-  const { project, branch } = args;
-  const glob = await project.$getDeploymentProductionBranchGlob();
-  if (minimatch(branch, glob)) {
-    return "production";
-  }
-  return "preview";
-}

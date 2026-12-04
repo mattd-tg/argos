@@ -16,16 +16,8 @@ export interface ClientConfig {
   releaseVersion: string;
   contactEmail: string;
   github: {
-    appUrl: string;
     clientId: string;
-    loginUrl: string;
     marketplaceUrl: string;
-  };
-  githubLight: {
-    appUrl: string;
-  };
-  gitlab: {
-    loginUrl: string;
   };
   stripe: {
     pricingTableId: string;
@@ -36,6 +28,10 @@ export interface ClientConfig {
   };
   api: {
     baseUrl: string;
+  };
+  s3: {
+    /** Base URL of the file CDN. Empty when files are served from the bucket. */
+    publicImageBaseUrl: string;
   };
   deployments: {
     baseDomain: string;

@@ -2,6 +2,7 @@ import { PROJECT_NAME_MAX_LENGTH } from "@argos/schemas/project";
 import { invariant } from "@argos/util/invariant";
 import { TransactionOrKnex } from "objection";
 
+import type { AuthViewer } from "@/auth/payload";
 import {
   Account,
   AuditTrail,
@@ -24,10 +25,10 @@ import {
   ScreenshotDiffReview,
   TeamUser,
   Test,
-  User,
 } from "@/database/models";
 import {
-  applyProjectVisibility,
+  getProjectVisibility,
+  queryVisibleProjectIds,
   DELETED_PROJECT_NAME_PREFIX,
 } from "@/database/services/project";
 import { detachDomainAlias } from "@/database/services/project-domain";
@@ -45,18 +46,19 @@ import { sendNotification } from "@/notification";
 import { invalidId } from "../util";
 
 async function getProjectDeleteNotificationRecipients(project: Project) {
-  await project.$fetchGraph("account", { skipFetched: true });
-  invariant(project.account, "project.account is undefined");
+  const { account } = await project.$fetchGraph("account", {
+    skipFetched: true,
+  });
 
-  if (project.account.type !== "team") {
-    return project.account.$getOwnerIds();
+  if (account.type !== "team") {
+    return account.$getOwnerIds();
   }
 
-  const teamId = project.account.teamId;
+  const teamId = account.teamId;
   invariant(teamId, "project.account.teamId is undefined");
 
   const [ownerIds, teamContributors, projectContributors] = await Promise.all([
-    project.account.$getOwnerIds(),
+    account.$getOwnerIds(),
     TeamUser.query()
       .select("userId")
       .where("team_users.teamId", teamId)
@@ -89,19 +91,16 @@ async function getProjectDeleteNotificationRecipients(project: Project) {
  */
 export async function getAdminProject(args: {
   id: string;
-  user: User | undefined | null;
-  withGraphFetched?: string;
+  auth: AuthViewer | null;
 }): Promise<Project> {
   if (!isValidPgBigInt(args.id)) {
     throw invalidId();
   }
-  invariant(args.user, "no user");
-  const query = Project.queryNotDeleted().findById(args.id).throwIfNotFound();
-  if (args.withGraphFetched) {
-    query.withGraphFetched(args.withGraphFetched);
-  }
-  const project = await query;
-  const permissions = await project.$getPermissions(args.user);
+  invariant(args.auth, "no user");
+  const project = await Project.queryNotDeleted()
+    .findById(args.id)
+    .throwIfNotFound();
+  const permissions = await project.$getPermissions(args.auth);
   invariant(permissions.includes("admin"), "not admin");
   return project;
 }
@@ -115,17 +114,10 @@ export async function getAdminProject(args: {
  */
 export async function getVisibleProjectIds(args: {
   account: Account;
-  user: { id: string; staff: boolean };
+  auth: AuthViewer;
 }): Promise<string[]> {
-  const query = applyProjectVisibility(
-    Project.query().where("accountId", args.account.id).select("projects.id"),
-    args,
-  );
-  if (!query) {
-    return [];
-  }
-  const rows = await query;
-  return rows.map((row) => row.id);
+  const visibility = await getProjectVisibility(args);
+  return visibility ? queryVisibleProjectIds(args.account.id, visibility) : [];
 }
 
 /**
@@ -140,15 +132,13 @@ export async function getVisibleProjectIds(args: {
  */
 export async function deleteProject(args: {
   id: string;
-  user: User | undefined | null;
+  auth: AuthViewer | null;
 }) {
   const project = await getAdminProject({
     id: args.id,
-    user: args.user,
-    withGraphFetched: "account",
-  });
+    auth: args.auth,
+  }).then((project) => project.$fetchGraph("account"));
   const recipients = await getProjectDeleteNotificationRecipients(project);
-  invariant(project.account, "project.account is undefined");
 
   const released = await transaction(async (trx) => {
     // The stamp goes first and carries its own `deletedAt IS NULL`, so it is

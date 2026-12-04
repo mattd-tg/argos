@@ -2,6 +2,7 @@ import { assertNever } from "@argos/util/assertNever";
 import { formatDuration } from "@argos/util/date-format";
 import clsx from "clsx";
 
+import { useIsPhoneLayout } from "@/containers/Build/PhoneLayout";
 import {
   BuildModeDescription,
   BuildModeLabel,
@@ -33,6 +34,9 @@ const _BuildFragment = graphql(`
     concludedAt
     name
     commit
+    commitDetails {
+      ...CommitInfo_Commit
+    }
     branch
     mode
     mergeQueue
@@ -72,13 +76,36 @@ const _BuildFragment = graphql(`
   }
 `);
 
+// On a phone the list is drawn like the snapshot's metadata next to it: one
+// white card, a hairline between entries, the name above the value.
 function Dt(props: { children: React.ReactNode }) {
-  return <dt className="text-low mb-1 text-xs font-[450]">{props.children}</dt>;
+  const isPhone = useIsPhoneLayout();
+  return (
+    <dt
+      className={clsx(
+        "text-low text-xs",
+        isPhone
+          ? "border-t-thin px-4 pt-2.5 pb-1 first:border-t-0"
+          : "mb-1 font-[450]",
+      )}
+    >
+      {props.children}
+    </dt>
+  );
 }
 
 function Dd(props: { children: React.ReactNode }) {
+  const isPhone = useIsPhoneLayout();
   return (
-    <dd className="text-default mb-6 text-sm font-medium">{props.children}</dd>
+    <dd
+      className={clsx(
+        "text-default text-sm font-medium",
+        // No tooltip on a phone: a long branch name wraps instead of being cut.
+        isPhone ? "px-4 pb-2.5 wrap-anywhere" : "mb-6",
+      )}
+    >
+      {props.children}
+    </dd>
   );
 }
 
@@ -154,8 +181,15 @@ export function BuildInfos(props: {
   params: BuildParams;
 }) {
   const { build, params } = props;
+  const isPhone = useIsPhoneLayout();
   return (
-    <dl>
+    <dl
+      className={
+        isPhone
+          ? "border-thin dark:bg-subtle rounded-xl bg-white py-1"
+          : undefined
+      }
+    >
       <Dt>Created</Dt>
       <Dd>
         <Time date={build.createdAt} format="dateTime" />
@@ -272,7 +306,11 @@ export function BuildInfos(props: {
 
       <Dt>Changes commit</Dt>
       <Dd>
-        <CommitLink repoUrl={props.repoUrl} commit={build.commit} />
+        <CommitLink
+          repoUrl={props.repoUrl}
+          commit={build.commit}
+          details={build.commitDetails}
+        />
       </Dd>
 
       {build.metadata?.testReport?.status && (

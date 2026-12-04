@@ -32,7 +32,8 @@ export async function getPublicUrl(
   return url;
 }
 
-const IMAGEKIT_PIXELS_LIMIT = 100_000_000;
+/** The image CDN refuses a larger source (`infra/lambda/files-transform.ts`). */
+export const CDN_PIXELS_LIMIT = 100_000_000;
 
 function getPixelsInFile(file: FileModel) {
   if (file.isSizedImage()) {
@@ -41,15 +42,32 @@ function getPixelsInFile(file: FileModel) {
   return null;
 }
 
-export function getImageKitUrl(key: string) {
-  return new URL(key, config.get("s3.publicImageBaseUrl")).href;
+type ImageUrlOptions = {
+  /**
+   * Serve the image exactly as it was uploaded. The CDN otherwise picks the
+   * format of each response itself, so a small PNG can come back as a JPEG:
+   * fine for a browser, wrong for an API client that saves or compares the
+   * file.
+   */
+  original?: boolean;
+};
+
+export function getCdnUrl(key: string, options?: ImageUrlOptions) {
+  const url = new URL(key, config.get("s3.publicImageBaseUrl"));
+  if (options?.original) {
+    url.searchParams.set("tr", "orig-true");
+  }
+  return url.href;
 }
 
-export async function getPublicImageFileUrl(file: FileModel) {
+export async function getPublicImageFileUrl(
+  file: FileModel,
+  options?: ImageUrlOptions,
+) {
   if (config.get("s3.publicImageBaseUrl")) {
     const pixels = getPixelsInFile(file);
-    if (pixels !== null && pixels < IMAGEKIT_PIXELS_LIMIT) {
-      return getImageKitUrl(file.key);
+    if (pixels !== null && pixels < CDN_PIXELS_LIMIT) {
+      return getCdnUrl(file.key, options);
     }
   }
 
@@ -64,9 +82,12 @@ export async function getPublicImageFileUrl(file: FileModel) {
  * attacker-controlled content cannot be rendered as active content on the
  * storage origin.
  */
-export async function getPublicFileUrl(file: FileModel) {
+export async function getPublicFileUrl(
+  file: FileModel,
+  options?: ImageUrlOptions,
+) {
   if (file.isImage()) {
-    return getPublicImageFileUrl(file);
+    return getPublicImageFileUrl(file, options);
   }
   return getPublicUrl(file.key, { download: true });
 }

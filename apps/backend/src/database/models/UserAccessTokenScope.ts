@@ -1,3 +1,4 @@
+import { AuthMethodSchema, type AuthMethod } from "@argos/schemas/auth-method";
 import type { RelationMappings } from "objection";
 
 import { Model } from "../util/model";
@@ -17,6 +18,10 @@ export class UserAccessTokenScope extends Model {
         properties: {
           userAccessTokenId: { type: "string" },
           accountId: { type: "string" },
+          authMethod: {
+            type: ["string", "null"],
+            enum: [...AuthMethodSchema.options, null],
+          },
         },
       },
     ],
@@ -24,6 +29,12 @@ export class UserAccessTokenScope extends Model {
 
   userAccessTokenId!: string;
   accountId!: string;
+  /**
+   * How the user had signed in for this account, when it is a team, in the
+   * session the token was issued from. A team requiring a sign-in method stays
+   * out of reach unless it matches.
+   */
+  authMethod!: AuthMethod | null;
 
   static override get relationMappings(): RelationMappings {
     return {

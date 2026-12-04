@@ -1,5 +1,5 @@
 import { invariant } from "@argos/util/invariant";
-import pRetry from "p-retry";
+import type { WithGraphModel } from "objection";
 import z from "zod";
 
 import {
@@ -49,16 +49,17 @@ function decodeToken(bearerToken: string, marker: string) {
     const parsed = JSON.parse(payload);
     return AuthTokenPayloadSchema.parse(parsed);
   } catch {
-    throw boom(401, `Invalid token (token: "${bearerToken}")`);
+    throw boom(
+      401,
+      "This tokenless token is not valid. Update the Argos SDK or set ARGOS_TOKEN.",
+    );
   }
 }
 
 /**
- * Compute the slug ("account/project-name") of a project. Requires the
- * `account` relation to be fetched.
+ * Compute the slug ("account/project-name") of a project.
  */
-function getProjectSlug(project: Project): string {
-  invariant(project.account, "account is not fetched");
+function getProjectSlug(project: WithGraphModel<Project, "account">): string {
   return `${project.account.slug}/${project.name}`;
 }
 
@@ -127,7 +128,7 @@ type WorkflowRunLookup = {
  */
 const inProgressRunStore = redisCache.createStore({
   maxAge: 60 * 1000,
-  // The default (3s) would cut the retries short.
+  // The default (3s) would cut short the GitHub client's retries.
   timeout: 20 * 1000,
   getCacheKey: (lookup: WorkflowRunLookup) => [
     "tokenless-github-run",
@@ -149,28 +150,25 @@ const inProgressRunStore = redisCache.createStore({
       );
     }
 
-    const githubRun = await pRetry(
-      async () => {
-        try {
-          const result = await octokit.actions.getWorkflowRun({
-            owner: lookup.owner,
-            repo: lookup.repository,
-            run_id: lookup.runId,
-            filter: "latest",
-          });
-          return result;
-        } catch (error) {
-          if (checkOctokitErrorStatus(404, error)) {
-            return null;
-          }
-          throw error;
+    const githubRun = await octokit.actions
+      .getWorkflowRun({
+        owner: lookup.owner,
+        repo: lookup.repository,
+        run_id: lookup.runId,
+        filter: "latest",
+      })
+      .catch((error: unknown) => {
+        if (checkOctokitErrorStatus(404, error)) {
+          return null;
         }
-      },
-      { retries: 3 },
-    );
+        throw error;
+      });
 
     if (!githubRun) {
-      throw boom(404, `GitHub run not found (token: "${lookup.bearerToken}")`);
+      throw boom(
+        404,
+        `GitHub run not found: run ${lookup.runId} in ${lookup.owner}/${lookup.repository}.`,
+      );
     }
 
     const isRunInProgress =
@@ -182,7 +180,7 @@ const inProgressRunStore = redisCache.createStore({
     if (!isRunInProgress) {
       throw boom(
         401,
-        `GitHub job is not in progress (token: "${lookup.bearerToken}")`,
+        `GitHub job is not in progress: run ${lookup.runId} in ${lookup.owner}/${lookup.repository}. Upload while the workflow is running.`,
       );
     }
 
@@ -219,8 +217,6 @@ export async function resolveTokenlessGitHubActionsContext(
     return null;
   }
 
-  invariant(repository.projects);
-
   // Dropped here rather than in the graph: the deleted rows still hold the
   // repository link, and leaving them in would let one shadow the live project
   // as "multiple projects found".
@@ -244,7 +240,7 @@ export async function resolveTokenlessGitHubActionsContext(
     if (!matching) {
       throw boom(
         400,
-        `Project "${authData.project}" not found for GitHub repository (token: "${bearerToken}"). Ensure the project slug matches an Argos project linked to this repository.`,
+        `Project "${authData.project}" is not linked to GitHub repository ${authData.owner}/${authData.repository}. Check the project slug.`,
       );
     }
 
@@ -255,7 +251,7 @@ export async function resolveTokenlessGitHubActionsContext(
     if (projects.length > 1) {
       throw boom(
         400,
-        `Multiple projects found for GitHub repository (token: "${bearerToken}"). Please specify a project slug or a project token.`,
+        `Multiple projects found for GitHub repository ${authData.owner}/${authData.repository}. Set ARGOS_PROJECT to pick one, or use a project token.`,
       );
     }
 
@@ -277,6 +273,15 @@ export async function resolveTokenlessGitHubActionsContext(
     throw boom(
       401,
       "The Argos GitHub App is no longer installed on this repository. Reinstall the app or use a project token.",
+    );
+  }
+
+  // The app without content access has no Actions permission, so GitHub
+  // refuses it the workflow run.
+  if (installation.app === "light") {
+    throw boom(
+      400,
+      "Tokenless authentication is not supported for repositories connected through GitHub without content access, because Argos cannot look up their workflow runs. Authenticate with GitHub Actions OIDC or set the ARGOS_TOKEN environment variable. Learn more: https://argos-ci.com/docs/learn/integrations/github-actions-authentication#tokenless-limitations",
     );
   }
 

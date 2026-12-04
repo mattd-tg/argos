@@ -1,14 +1,19 @@
 import { invariant } from "@argos/util/invariant";
 import gqlTag from "graphql-tag";
 
+import type { ScreenshotDiff } from "@/database/models";
 import { getStartDateFromPeriod } from "@/metrics/test";
-import { getImageKitUrl, getPublicFileUrl } from "@/storage";
+import { getDiffConfigOrigin } from "@/screenshot-diff/diff/config";
+import { getLayoutShiftRegions } from "@/screenshot-diff/layout-shift";
+import { getCdnUrl, getPublicFileUrl } from "@/storage";
 
 import {
+  IDiffConfigSource,
   IResolvers,
   IScreenshotDiffResolvers,
   IScreenshotDiffStatus,
 } from "../__generated__/resolver-types";
+import type { Context } from "../context";
 import { getVariantKey } from "../services/variant-key";
 
 const { gql } = gqlTag;
@@ -43,10 +48,47 @@ export const typeDefs = gql`
     height: Int
     status: ScreenshotDiffStatus!
     group: String
-    threshold: Float
+    "The settings this diff was computed with, null for the default"
+    diffConfig: DiffConfig
+    "Where diffConfig came from, null with the default"
+    diffConfigSource: DiffConfigSource
     test: Test
     occurrences(period: MetricsPeriod!): Int!
     contentType: String!
+    "Content that moved rather than changed, when it explains part of the mask"
+    layoutShift: LayoutShift
+  }
+
+  "A rectangle in the pixel space of a diff mask"
+  type Rect {
+    x: Int!
+    y: Int!
+    width: Int!
+    height: Int!
+  }
+
+  "A block that moved, where it was in the baseline and where it is in the changes"
+  type LayoutShiftMove {
+    "Left edge in the changes"
+    x: Int!
+    "Left edge in the baseline"
+    baseX: Int!
+    width: Int!
+    baseY: Int!
+    headY: Int!
+    height: Int!
+    "Vertical move in pixels, positive when the block moved down"
+    dy: Int!
+    "Horizontal move in pixels, positive when the block moved right"
+    dx: Int!
+  }
+
+  "Content that moved between the baseline and the changes screenshot"
+  type LayoutShift {
+    "Areas of the mask whose pixels differ only because content moved"
+    hidden: [Rect!]!
+    "Blocks that moved, top to bottom, drawn in place of the hidden areas"
+    moves: [LayoutShiftMove!]!
   }
 
   type ScreenshotDiffConnection implements Connection {
@@ -90,6 +132,24 @@ const statusResolver: IScreenshotDiffResolvers["status"] = async (
 
   return diffStatus as IScreenshotDiffStatus;
 };
+
+const GRAPHQL_DIFF_CONFIG_SOURCES = {
+  screenshot: IDiffConfigSource.Screenshot,
+  project: IDiffConfigSource.Project,
+} as const;
+
+async function loadDiffConfigOrigin(
+  screenshotDiff: ScreenshotDiff,
+  ctx: Context,
+) {
+  const screenshot = screenshotDiff.compareScreenshotId
+    ? await ctx.loaders.Screenshot.load(screenshotDiff.compareScreenshotId)
+    : null;
+  return getDiffConfigOrigin({
+    stored: screenshotDiff.diffConfig,
+    screenshot: screenshot ?? { diffConfig: null, threshold: null },
+  });
+}
 
 export const resolvers: IResolvers = {
   ScreenshotDiff: {
@@ -139,7 +199,7 @@ export const resolvers: IResolvers = {
         if (!screenshotDiff.s3Id) {
           return null;
         }
-        return getImageKitUrl(screenshotDiff.s3Id);
+        return getCdnUrl(screenshotDiff.s3Id);
       }
       const file = await ctx.loaders.File.load(screenshotDiff.fileId);
       invariant(file, "File not found");
@@ -175,14 +235,22 @@ export const resolvers: IResolvers = {
       return file.height;
     },
     status: statusResolver,
-    threshold: async (screenshotDiff, _args, ctx) => {
-      if (!screenshotDiff.compareScreenshotId) {
+    layoutShift: (screenshotDiff) => {
+      if (!screenshotDiff.layoutShift) {
         return null;
       }
-      const compareScreenshot = await ctx.loaders.Screenshot.load(
-        screenshotDiff.compareScreenshotId,
-      );
-      return compareScreenshot?.threshold ?? null;
+      const regions = getLayoutShiftRegions(screenshotDiff.layoutShift);
+      // Hiding pixels with no outline to draw in their place would take them
+      // off the screen with nothing to say so: show the mask whole instead.
+      return regions.moves.length > 0 ? regions : null;
+    },
+    diffConfig: async (screenshotDiff, _args, ctx) => {
+      const origin = await loadDiffConfigOrigin(screenshotDiff, ctx);
+      return origin?.config ?? null;
+    },
+    diffConfigSource: async (screenshotDiff, _args, ctx) => {
+      const origin = await loadDiffConfigOrigin(screenshotDiff, ctx);
+      return origin ? GRAPHQL_DIFF_CONFIG_SOURCES[origin.source] : null;
     },
     test: async (screenshotDiff, _args, ctx) => {
       if (!screenshotDiff.testId) {

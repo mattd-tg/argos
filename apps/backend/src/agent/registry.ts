@@ -24,7 +24,8 @@ const AGENTS: AgentDefinition[] = [
   { id: "claude-code", displayName: "Claude Code" },
   { id: "claude", displayName: "Claude" },
   { id: "openai-codex", displayName: "OpenAI Codex" },
-  { id: "cursor", displayName: "Cursor" },
+  { id: "chatgpt", displayName: "ChatGPT" },
+  { id: "cursor", displayName: "Grok Build" },
   { id: "vscode", displayName: "Visual Studio Code" },
   { id: "windsurf", displayName: "Windsurf" },
   { id: "zed", displayName: "Zed" },
@@ -93,7 +94,7 @@ export function resolveReportedAgentId(name: string): string {
 
 /**
  * Whether an id names an agent in this registry — used to tell the well-known
- * OAuth apps that are agents (Claude, Cursor, …) from the ones that are not
+ * OAuth apps that are agents (Claude, Grok Build, …) from the ones that are not
  * (the Argos CLI itself).
  */
 export function isAgentId(id: string): boolean {

@@ -6,13 +6,22 @@
  * Schema for `tools/list` and validates arguments and structured results, so
  * MCP clients get the exact same validation the REST API applies.
  */
+import { invariant } from "@argos/util/invariant";
+import { isRecord } from "@argos/util/isRecord";
 import { trimTrailingSlash } from "@argos/util/url";
-import { McpServer, ResourceTemplate } from "@modelcontextprotocol/server";
+import {
+  McpServer,
+  ResourceTemplate,
+  type StandardSchemaWithJSON,
+} from "@modelcontextprotocol/server";
+import type { z } from "zod";
 
 import config from "@/config";
 import { getSkillFileUrl, getSkills } from "@/skills/registry";
 
 import { callTool } from "./dispatch";
+import { EVENTS_EXTENSION_ID, registerEventsExtension } from "./events";
+import { typeEveryArgument } from "./input-schema";
 import { mcpTools } from "./tools";
 
 const MCP_INSTRUCTIONS = `Argos is a visual testing platform: CI uploads screenshots as "builds", Argos diffs them against a baseline, and users review and approve or reject the detected changes.
@@ -41,6 +50,7 @@ export const MCP_SERVER_INFO = {
 export const MCP_SERVER_CAPABILITIES = {
   tools: { listChanged: false },
   resources: { listChanged: false },
+  extensions: { [EVENTS_EXTENSION_ID]: {} },
 } as const;
 
 /**
@@ -59,7 +69,7 @@ export function createMcpServer(context: { authorization: string }): McpServer {
       {
         ...(tool.title ? { title: tool.title } : {}),
         description: tool.description,
-        inputSchema: tool.inputSchema,
+        inputSchema: validateOnly(tool.inputSchema),
         ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
         annotations: tool.annotations,
       },
@@ -68,8 +78,43 @@ export function createMcpServer(context: { authorization: string }): McpServer {
   }
 
   registerSkillResources(server);
+  registerEventsExtension(server, context.authorization);
 
   return server;
+}
+
+/**
+ * Validate tool arguments against the API's Zod schema, but hand the tool the
+ * arguments as the client sent them. Dispatch turns them back into a REST
+ * request that the API parses again, and a parsed value does not always
+ * survive the trip: a `Date` stringifies to a format the API rejects, and a
+ * comma-separated list split into an array becomes a repeated parameter.
+ *
+ * The JSON Schema it advertises gives every argument a `type`
+ * ({@link typeEveryArgument}).
+ */
+function validateOnly(
+  schema: z.ZodObject,
+): StandardSchemaWithJSON<Record<string, unknown>> {
+  const standard = schema["~standard"];
+  return {
+    "~standard": {
+      ...standard,
+      jsonSchema: {
+        ...standard.jsonSchema,
+        input: (options) =>
+          typeEveryArgument(standard.jsonSchema.input(options)),
+      },
+      validate: async (value) => {
+        const result = await standard.validate(value);
+        if (result.issues) {
+          return result;
+        }
+        invariant(isRecord(value), "tool arguments are not an object");
+        return { value };
+      },
+    },
+  };
 }
 
 /**

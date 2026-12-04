@@ -29,7 +29,6 @@ import { createProject } from "./handlers/createProject";
 import { createReview } from "./handlers/createReview";
 import { deleteComment } from "./handlers/deleteComment";
 import { dismissReview } from "./handlers/dismissReview";
-import { exchangeCliToken } from "./handlers/exchangeCliToken";
 import { exchangeGitHubActionsOidcToken } from "./handlers/exchangeGitHubActionsOidcToken";
 import { exchangeGitHubActionsTokenlessToken } from "./handlers/exchangeGitHubActionsTokenlessToken";
 import { finalizeBuilds } from "./handlers/finalizeBuilds";
@@ -50,6 +49,7 @@ import { listBuildDiffs } from "./handlers/listBuildDiffs";
 import { listBuilds } from "./handlers/listBuilds";
 import { listComments } from "./handlers/listComments";
 import { listIgnoredChanges } from "./handlers/listIgnoredChanges";
+import { listProjectEventsHandler } from "./handlers/listProjectEvents";
 import { listProjects } from "./handlers/listProjects";
 import { listReviews } from "./handlers/listReviews";
 import { listTestChanges } from "./handlers/listTestChanges";
@@ -73,6 +73,14 @@ import {
   listProjectDeployments,
   updateProjectDomain,
 } from "./handlers/projectDeployments";
+import {
+  createAccountProjectTokenHandler,
+  createProjectTokenHandler,
+  deleteAccountProjectTokenHandler,
+  deleteProjectTokenHandler,
+  listAccountProjectTokensHandler,
+  listProjectTokensHandler,
+} from "./handlers/projectTokens";
 import { removeCommentReaction } from "./handlers/removeCommentReaction";
 import {
   resolveCommentThread,
@@ -102,6 +110,15 @@ import {
 import { updateBuild } from "./handlers/updateBuild";
 import { updateComment } from "./handlers/updateComment";
 import { updateProject } from "./handlers/updateProject";
+import {
+  createAccountWebhookHandler,
+  deleteAccountWebhookHandler,
+  getAccountWebhookHandler,
+  getWebhookDeliveryHandler,
+  listAccountWebhooksHandler,
+  listWebhookDeliveriesHandler,
+  resendWebhookDeliveryHandler,
+} from "./handlers/webhooks";
 import { schema } from "./schema";
 import { errorHandler, registerHandler } from "./util";
 
@@ -146,7 +163,6 @@ registerHandler(router, resolveCommentThread);
 registerHandler(router, unresolveCommentThread);
 registerHandler(router, subscribeCommentThread);
 registerHandler(router, unsubscribeCommentThread);
-registerHandler(router, exchangeCliToken);
 registerHandler(router, exchangeGitHubActionsOidcToken);
 registerHandler(router, exchangeGitHubActionsTokenlessToken);
 registerHandler(router, createDeployment);
@@ -166,6 +182,7 @@ registerHandler(router, getTest);
 registerHandler(router, listTestChanges);
 registerHandler(router, listBuilds);
 registerHandler(router, listProjects);
+registerHandler(router, listProjectEventsHandler);
 registerHandler(router, resolveDeploymentDomain);
 registerHandler(router, updateBuild);
 registerHandler(router, listAccountMembers);
@@ -189,6 +206,19 @@ registerHandler(router, unsubscribeTest);
 registerHandler(router, getAccount);
 registerHandler(router, updateAccount);
 registerHandler(router, listProjectContributors);
+registerHandler(router, listProjectTokensHandler);
+registerHandler(router, createProjectTokenHandler);
+registerHandler(router, deleteProjectTokenHandler);
+registerHandler(router, listAccountProjectTokensHandler);
+registerHandler(router, createAccountProjectTokenHandler);
+registerHandler(router, deleteAccountProjectTokenHandler);
+registerHandler(router, listAccountWebhooksHandler);
+registerHandler(router, createAccountWebhookHandler);
+registerHandler(router, getAccountWebhookHandler);
+registerHandler(router, deleteAccountWebhookHandler);
+registerHandler(router, listWebhookDeliveriesHandler);
+registerHandler(router, getWebhookDeliveryHandler);
+registerHandler(router, resendWebhookDeliveryHandler);
 registerHandler(router, setProjectContributor);
 registerHandler(router, removeProjectContributorHandler);
 registerHandler(router, listAutomationRules);

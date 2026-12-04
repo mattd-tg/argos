@@ -3,7 +3,7 @@ import { invariant } from "@argos/util/invariant";
 import { useAtomValue } from "jotai/react";
 
 import { ButtonGroup } from "@/ui/ButtonGroup";
-import { imgkit } from "@/ui/ImageKitPicture";
+import { withCdnTransformations } from "@/ui/CdnPicture";
 import { useEventCallback } from "@/ui/useEventCallback";
 import { useColoredRects } from "@/util/color-detection/hook";
 import type { Rect } from "@/util/color-detection/types";
@@ -19,7 +19,7 @@ import {
   GoToNextChangesButton,
   GoToPreviousChangesButton,
 } from "./toolbar/NavChangesButton";
-import { OverlayToggle } from "./toolbar/OverlayToggle";
+import { LayoutShiftToggle, OverlayToggle } from "./toolbar/OverlayToggle";
 import { SettingsButton } from "./toolbar/SettingsButton";
 import {
   useZoomerSyncContext,
@@ -49,12 +49,15 @@ export const ChangesOverlayControls = memo(
      * preference about the pane, not something done to the snapshot.
      */
     settings?: boolean;
+    /** Whether the snapshot has moved content to show or hide. */
+    layoutShift?: boolean;
   }) {
-    const { settings = true } = props;
+    const { settings = true, layoutShift } = props;
     const { loading } = useBuildDiffHighlighterContext();
     return (
       <>
         <OverlayToggle />
+        {layoutShift && <LayoutShiftToggle />}
         {/*
          * All three enable together, once the changed areas have been detected —
          * so the group is what is busy until then, not any one button. It also has
@@ -90,12 +93,13 @@ export const ChangesOverlayControls = memo(
 export function ChangesMask(props: {
   /** The mask image. */
   url: string;
+  clipUrl?: string | undefined;
   className?: string;
   style?: React.CSSProperties;
   /** Laid out inside the span, purely to give it a size. */
   children?: React.ReactNode;
 }) {
-  const style = useOverlayStyle({ src: props.url });
+  const style = useOverlayStyle({ src: props.url, clipUrl: props.clipUrl });
   return (
     <span className={props.className} style={{ ...style, ...props.style }}>
       {props.children}
@@ -131,13 +135,26 @@ export function ChangesHighlights(props: {
   layoutSize?: Dimensions;
   /** Vertical placement of the image in the pane — must match the CSS. */
   verticalAlign?: "top" | "center";
+  /** Areas of the mask that are not changes, in its own pixel space. */
+  exclude?: ReadonlyArray<Rect> | undefined;
 }) {
-  const { url, paneSize, imgSize, layoutSize = imgSize, verticalAlign } = props;
+  const {
+    url,
+    paneSize,
+    imgSize,
+    layoutSize = imgSize,
+    verticalAlign,
+    exclude,
+  } = props;
   const color = useAtomValue(overlayColorAtom);
   const containerRef = useRef<HTMLDivElement>(null);
   const transform = useZoomTransform();
   const jpgUrl = useMemo(() => getChangesDetectionUrl(url), [url]);
-  const { rects, loading } = useColoredRects({ url: jpgUrl, blockSize: 24 });
+  const { rects, loading } = useColoredRects({
+    url: jpgUrl,
+    blockSize: 24,
+    exclude,
+  });
   const [imgScale] = useScaleContext();
   const realScale = imgScale ? imgScale * transform.scale : null;
   // Convert image coordinates to pane coordinates.
@@ -151,7 +168,8 @@ export function ChangesHighlights(props: {
         : 0;
     return [x * imgScale + x1, y * imgScale + y1];
   };
-  const { registerHighlighter, setLoading } = useBuildDiffHighlighterContext();
+  const { registerHighlighter, setLoading, setProgress } =
+    useBuildDiffHighlighterContext();
   // Nothing registers until the detector answers, so on its own the toolbar
   // cannot tell "still counting" from "nothing to step through". Reporting it is
   // what lets the toolbar mark those controls busy while they wait.
@@ -204,6 +222,14 @@ export function ChangesHighlights(props: {
     );
     setIndex(nextIndex);
   });
+
+  // A count of zero is an answer too: the detector read the mask and found
+  // nothing, which is not the same as not having read it.
+  const count = rects ? rects.length : null;
+  useEffect(() => {
+    setProgress(count === null ? null : { index, count });
+    return () => setProgress(null);
+  }, [index, count, setProgress]);
 
   const highlighter: Highlighter = useMemo(
     () => ({ highlight, go }),
@@ -265,7 +291,7 @@ export function ChangesHighlights(props: {
  * can see.
  */
 export function getChangesDetectionUrl(url: string): string {
-  return imgkit(url, ["f-jpg"]);
+  return withCdnTransformations(url, ["f-jpg"]);
 }
 
 function rectToSquare(rect: Rect, minSize: number): Rect {

@@ -35,9 +35,13 @@ const PROJECT_PATH = "acme/awesome-project";
 // Overridable per test: `null` is "the bytes are not there", which is what the
 // create tests want; the finalize tests hand back a real object instead.
 const headMediaObject = vi.hoisted(() =>
-  vi.fn<() => Promise<{ size: number; contentType: string } | null>>(
-    async () => null,
-  ),
+  vi.fn<
+    () => Promise<{
+      size: number;
+      contentType: string;
+      verified: boolean;
+    } | null>
+  >(async () => null),
 );
 vi.mock("@/media/object", () => ({
   headMediaObject,
@@ -47,7 +51,7 @@ vi.mock("@/media/object", () => ({
 // Reading the object back is S3's job and has its own tests.
 vi.mock("@/media/inspect", () => ({
   inspectMediaObject: vi.fn(async () => ({ width: 12, height: 34 })),
-  MediaContentMismatchError: class MediaContentMismatchError extends Error {},
+  MediaRejectedError: class MediaRejectedError extends Error {},
 }));
 
 vi.mock("@aws-sdk/s3-presigned-post", () => ({
@@ -103,7 +107,6 @@ const test = base.extend<{
     await use(
       await factory.Project.create({
         accountId: account.id,
-        token: "project-token",
         githubRepositoryId: repository.id,
       }),
     );
@@ -596,6 +599,7 @@ describe("finalize", () => {
     headMediaObject.mockResolvedValueOnce({
       size: 2048,
       contentType: "image/png",
+      verified: true,
     });
     const pullRequest = await factory.PullRequest.create({
       githubRepositoryId: repository.id,
@@ -630,6 +634,7 @@ describe("finalize", () => {
     headMediaObject.mockResolvedValueOnce({
       size: 2048,
       contentType: "image/png",
+      verified: true,
     });
     const pullRequest = await factory.PullRequest.create({
       githubRepositoryId: repository.id,

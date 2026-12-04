@@ -33,6 +33,7 @@ import {
   OAuthGrant,
   Project,
   ProjectUser,
+  Team,
   TeamSamlConfig,
   TeamUser,
   TwingateGatewayIdentity,
@@ -46,6 +47,7 @@ import {
   provisionGatewayIdentity,
 } from "@/database/services/twingate-gateway";
 import { factory, setupDatabase } from "@/database/testing";
+import { sessionViewer } from "@/database/testing/util";
 import { deleteAccount } from "@/graphql/services/account";
 import { createGraphQLWebSocketServer } from "@/graphql/ws";
 import logger from "@/logger";
@@ -470,7 +472,7 @@ describe("Twingate Gateway browser authentication", () => {
   }) => {
     const { teamAccount, project } = await enableEnrollment();
     const { id: teamAccountId, teamId, slug: accountSlug } = teamAccount;
-    const { id: projectId, name: projectName, token: projectToken } = project;
+    const { id: projectId, name: projectName } = project;
     const subject = "first-visit-subject";
     const token = await signGatewayToken({
       subject,
@@ -519,7 +521,6 @@ describe("Twingate Gateway browser authentication", () => {
         query Project($accountSlug: String!, $projectName: String!) {
           project(accountSlug: $accountSlug, projectName: $projectName) {
             id
-            token
           }
         }
       `,
@@ -527,7 +528,6 @@ describe("Twingate Gateway browser authentication", () => {
     }).expect(200);
     expect(projectResponse.body.data.project).toMatchObject({
       id: projectId,
-      token: projectToken,
     });
     const reviewBuild = await factory.Build.create({
       projectId,
@@ -626,6 +626,7 @@ describe("Twingate Gateway browser authentication", () => {
     });
     const { rawToken: ownerSessionToken } = await createSession({
       userId: owner.id,
+      method: "twingate",
     });
     const ownerToken = await signGatewayToken({ subject: ownerSubject });
     const viewerLevel = await graphqlRequest({
@@ -761,15 +762,13 @@ describe("Twingate Gateway browser authentication", () => {
 
     const project = await createProject({
       account: teamAccount,
-      user: owner,
+      auth: sessionViewer(owner),
       name: "created-after-enrollment",
     });
 
-    await expect(project.$getPermissions(user)).resolves.toEqual([
-      "review",
-      "view_settings",
-      "view",
-    ]);
+    await expect(project.$getPermissions(sessionViewer(user))).resolves.toEqual(
+      ["review", "view_settings", "view"],
+    );
   });
 
   test("creates exactly one identity graph for simultaneous first document requests", async () => {
@@ -870,7 +869,10 @@ describe("Twingate Gateway browser authentication", () => {
     const { project } = await enableEnrollment();
     const foreign = await factory.User.create();
     await factory.UserAccount.create({ userId: foreign.id });
-    const { rawToken, session } = await createSession({ userId: foreign.id });
+    const { rawToken, session } = await createSession({
+      userId: foreign.id,
+      method: "twingate",
+    });
     const subject = "foreign-cookie-subject";
     const token = await signGatewayToken({ subject });
 
@@ -1060,7 +1062,7 @@ describe("Twingate Gateway browser authentication", () => {
     await enableEnrollment();
     const token = await signGatewayToken({ subject });
 
-    await deleteAccount({ id: account.id, user });
+    await deleteAccount({ id: account.id, auth: sessionViewer(user) });
 
     await documentRequest("/projects", token).expect(303);
     const { user: enrolledUser } = await getGatewayMappedUser({
@@ -1469,7 +1471,10 @@ describe("Twingate Gateway browser authentication", () => {
   }) => {
     const foreign = await factory.User.create();
     await factory.UserAccount.create({ userId: foreign.id });
-    const { rawToken, session } = await createSession({ userId: foreign.id });
+    const { rawToken, session } = await createSession({
+      userId: foreign.id,
+      method: "twingate",
+    });
     const token = await signGatewayToken({ subject: viewer.subject });
 
     for (const path of [
@@ -1500,7 +1505,10 @@ describe("Twingate Gateway browser authentication", () => {
     viewer,
   }) => {
     const { subject, user } = viewer;
-    const session = await createSession({ userId: user.id });
+    const session = await createSession({
+      userId: user.id,
+      method: "twingate",
+    });
     const token = await signGatewayToken({
       subject,
       email: "renamed-in-twingate@example.test",
@@ -1539,7 +1547,10 @@ describe("Twingate Gateway browser authentication", () => {
     viewer,
   }) => {
     const { subject, user } = viewer;
-    const session = await createSession({ userId: user.id });
+    const session = await createSession({
+      userId: user.id,
+      method: "twingate",
+    });
     const token = await signGatewayToken({ subject });
 
     await request(app)
@@ -1556,7 +1567,10 @@ describe("Twingate Gateway browser authentication", () => {
     viewer,
   }) => {
     const { subject, user } = viewer;
-    const session = await createSession({ userId: user.id });
+    const session = await createSession({
+      userId: user.id,
+      method: "twingate",
+    });
     const token = await signGatewayToken({ subject });
     const settings = knex.client.connectionSettings;
     const originalHost = Reflect.get(settings, "host");
@@ -1646,7 +1660,10 @@ describe("Twingate Gateway browser authentication", () => {
       private: true,
     });
     const { subject, user } = viewer;
-    const session = await createSession({ userId: user.id });
+    const session = await createSession({
+      userId: user.id,
+      method: "twingate",
+    });
     const token = await signGatewayToken({ subject });
     const query = "mutation DeleteProject($id: ID!) { deleteProject(id: $id) }";
     const {
@@ -1672,7 +1689,10 @@ describe("Twingate Gateway browser authentication", () => {
       twingateUserId: ownerSubject,
       userId: owner.id,
     });
-    const ownerSession = await createSession({ userId: owner.id });
+    const ownerSession = await createSession({
+      userId: owner.id,
+      method: "twingate",
+    });
     const {
       body: { data: ownerData, errors: ownerErrors },
     } = await graphqlRequest({
@@ -1709,16 +1729,17 @@ describe("Twingate Gateway browser authentication", () => {
       ssoUrl: "https://idp.example.test/login",
       signingCertificate: "test-certificate",
       enabled: true,
-      enforced: true,
-      enforcedAt: new Date().toISOString(),
     });
+    await Team.query().findById(teamId).patch({ enforcedAuthMethod: "saml" });
     await factory.TeamUser.create({
       teamId,
       userId: user.id,
       userLevel: "member",
-      lastAuthMethod: "twingate",
     });
-    const session = await createSession({ userId: user.id });
+    const session = await createSession({
+      userId: user.id,
+      method: "twingate",
+    });
     const token = await signGatewayToken({ subject });
 
     const {
@@ -1740,7 +1761,10 @@ describe("Gateway-mode native authentication lockdown", () => {
     viewer,
   }) => {
     const { subject, user } = viewer;
-    const session = await createSession({ userId: user.id });
+    const session = await createSession({
+      userId: user.id,
+      method: "twingate",
+    });
     const token = await signGatewayToken({ subject });
     const mutations = [
       'mutation { requestEmailSignup(email: "new-user@example.test") }',
@@ -1919,7 +1943,10 @@ describe("Gateway GraphQL WebSockets", () => {
     viewer,
   }) => {
     const { subject, user } = viewer;
-    const session = await createSession({ userId: user.id });
+    const session = await createSession({
+      userId: user.id,
+      method: "twingate",
+    });
     const token = await signGatewayToken({ subject });
     const unmapped = await signGatewayToken({ subject: "unmapped-ws-user" });
 
@@ -1982,7 +2009,10 @@ describe("Gateway GraphQL WebSockets", () => {
     "rejects a subsequent operation on the same live socket after %s while the GAT remains valid",
     async (invalidation, { viewer }) => {
       const { subject, user, account } = viewer;
-      const { rawToken, session } = await createSession({ userId: user.id });
+      const { rawToken, session } = await createSession({
+        userId: user.id,
+        method: "twingate",
+      });
       const token = await signGatewayToken({
         subject,
         expiresInSeconds: 3600,
@@ -2075,7 +2105,10 @@ describe("Gateway GraphQL WebSockets", () => {
     viewer,
   }) => {
     const { subject, user, account } = viewer;
-    const session = await createSession({ userId: user.id });
+    const session = await createSession({
+      userId: user.id,
+      method: "twingate",
+    });
     let token = await signGatewayToken({
       subject,
       expiresInSeconds: 1,

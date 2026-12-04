@@ -120,7 +120,6 @@ async function createBootstrapState(
   });
   const project = await Project.query(trx).insertAndFetch({
     name: INITIAL_PROJECT_NAME,
-    token: Project.generateToken(),
     private: true,
     accountId: teamAccount.id,
   });

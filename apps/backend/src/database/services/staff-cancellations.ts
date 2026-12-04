@@ -2,10 +2,12 @@ import type { QueryBuilder } from "objection";
 
 import { classifyInvoice, getInvoiceRevenue, toEuros } from "@/stripe/revenue";
 
-import { Plan, StripeInvoice, Subscription } from "../models";
-
-/** What `Account#getActiveSubscription` counts as running. */
-const RUNNING_STATUSES = ["active", "trialing", "past_due"];
+import {
+  Plan,
+  RUNNING_SUBSCRIPTION_STATUSES,
+  StripeInvoice,
+  Subscription,
+} from "../models";
 
 /**
  * The invoices that state what a subscription costs per cycle.
@@ -14,6 +16,12 @@ const RUNNING_STATUSES = ["active", "trialing", "past_due"];
  * and reading the last one of those would understate what the team paid.
  */
 const CYCLE_BILLING_REASONS = ["subscription_create", "subscription_cycle"];
+
+/**
+ * Finalized and still owed. "open" is also where a bill sits during Stripe's
+ * payment retries; "uncollectible" is where they give up, if so configured.
+ */
+const UNPAID_INVOICE_STATUSES = ["open", "uncollectible"];
 
 const MONTH_MS = (365.25 / 12) * 24 * 3600 * 1000;
 
@@ -29,7 +37,7 @@ function whereTeamRenews(builder: QueryBuilder<Subscription>) {
       .join("plans as renewing_plan", "renewing_plan.id", "renewing.planId")
       .whereColumn("renewing.accountId", "subscriptions.accountId")
       .whereNot("renewing_plan.name", "free")
-      .whereIn("renewing.status", RUNNING_STATUSES)
+      .whereIn("renewing.status", RUNNING_SUBSCRIPTION_STATUSES)
       .whereNull("renewing.endDate")
       .whereRaw(`renewing."startDate" < now()`),
   );
@@ -52,7 +60,10 @@ export async function getStaffCancellations(
       // A granted plan keeps the team a customer whatever its subscriptions say.
       .whereNull("accounts.forcedPlanId")
       .whereNot("plans.name", "free")
-      .whereIn("subscriptions.status", ["canceled", ...RUNNING_STATUSES])
+      .whereIn("subscriptions.status", [
+        "canceled",
+        ...RUNNING_SUBSCRIPTION_STATUSES,
+      ])
       .whereNotNull("subscriptions.endDate")
       .whereRaw(
         `coalesce(subscriptions."canceledAt", subscriptions."endDate") >= now() - make_interval(days => ?)`,
@@ -81,12 +92,18 @@ export async function getStaffCancellations(
 /** What a subscription brought in, in euros. */
 export type SubscriptionRevenue = {
   /**
-   * What one month of it was worth, read off its last cycle bill. Null when it
-   * never billed a cycle: canceled during its trial.
+   * What one month of it was worth, read off its last paid cycle bill. Null
+   * when it never paid a cycle: canceled during its trial.
    */
   monthly: number | null;
   /** Everything it was paid. Null when the provider shares no invoices. */
   lifetime: number | null;
+  /**
+   * Its last cycle bill, when that one was never paid: the failed payment that
+   * usually ends the subscription, often a bill much larger than the paid one
+   * before it. Null when the last cycle bill was paid.
+   */
+  unpaidBill: number | null;
 };
 
 /**
@@ -113,7 +130,7 @@ export async function getSubscriptionRevenues(
     stripeSubscriptionIds.length > 0
       ? StripeInvoice.query()
           .whereIn("stripeSubscriptionId", stripeSubscriptionIds)
-          .where("status", "paid")
+          .whereIn("status", ["paid", ...UNPAID_INVOICE_STATUSES])
           .orderBy("stripeCreatedAt", "desc")
       : [],
     githubPlanIds.length > 0 ? Plan.query().findByIds(githubPlanIds) : [],
@@ -140,25 +157,36 @@ export async function getSubscriptionRevenues(
             ? toEuros({ amount: priceCents / 100, currency: "usd" })
             : null,
         lifetime: null,
+        unpaidBill: null,
       };
     }
 
     const subscriptionInvoices =
       invoicesBySubscriptionId.get(subscription.stripeSubscriptionId) ?? [];
-    const lifetime = subscriptionInvoices.reduce(
-      (total, invoice) => total + toEuros(getInvoiceRevenue(invoice)),
-      0,
-    );
-    const lastCycle = subscriptionInvoices.find(
+    const lifetime = subscriptionInvoices
+      .filter((invoice) => invoice.status === "paid")
+      .reduce(
+        (total, invoice) => total + toEuros(getInvoiceRevenue(invoice)),
+        0,
+      );
+    const cycleBills = subscriptionInvoices.filter(
       (invoice) =>
         invoice.billingReason !== null &&
         CYCLE_BILLING_REASONS.includes(invoice.billingReason) &&
         getInvoiceRevenue(invoice).amount > 0,
     );
+    const lastPaidCycle = cycleBills.find(
+      (invoice) => invoice.status === "paid",
+    );
+    const lastCycle = cycleBills[0];
 
     return {
-      monthly: lastCycle ? getMonthlyAmount(lastCycle) : null,
+      monthly: lastPaidCycle ? getMonthlyAmount(lastPaidCycle) : null,
       lifetime,
+      unpaidBill:
+        lastCycle && lastCycle.status !== "paid"
+          ? toEuros(getInvoiceRevenue(lastCycle))
+          : null,
     };
   });
 }

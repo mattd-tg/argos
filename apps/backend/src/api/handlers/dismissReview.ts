@@ -3,6 +3,7 @@ import { ZodOpenApiOperationObject } from "zod-openapi";
 
 import { dismissBuildReview } from "@/build/dismissBuildReview";
 import { BuildReview } from "@/database/models";
+import { isValidPgBigInt } from "@/database/util/biginteger";
 import { boom } from "@/util/error";
 
 import { loadBuildForAuth } from "../auth/build";
@@ -29,6 +30,7 @@ export const dismissReviewOperation = {
     "Dismiss a previously submitted review on a build, clearing its effect on the build's review status.",
   tags: ["Reviews"],
   security: patOrOAuthAuth(["reviews:write"]),
+  "x-mcp": { destructive: true },
   requestParams: {
     path: z.object({
       owner: AccountSlug,
@@ -39,7 +41,7 @@ export const dismissReviewOperation = {
   },
   responses: {
     "200": {
-      description: "Review dismissed successfully — returns the review",
+      description: "The dismissed review",
       content: {
         "application/json": {
           schema: BuildReviewSchema,
@@ -64,7 +66,9 @@ export const dismissReview: CreateAPIHandler = ({ post }) => {
         message: "You do not have permission to dismiss this review",
       });
 
-      const review = await BuildReview.query().findById(params.reviewId);
+      const review = isValidPgBigInt(params.reviewId)
+        ? await BuildReview.query().findById(params.reviewId)
+        : null;
       if (!review || review.buildId !== build.id) {
         throw boom(404, "Review not found");
       }

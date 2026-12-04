@@ -1,9 +1,11 @@
+import { normalizeDiffConfig, type DiffConfig } from "@argos/schemas/diff";
 import { ProjectNameSchema } from "@argos/schemas/project";
 import { assertNever } from "@argos/util/assertNever";
 import { invariant } from "@argos/util/invariant";
 import * as Sentry from "@sentry/node";
 import type { PartialModelRow, QueryBuilder } from "objection";
 
+import type { AuthViewer } from "@/auth/payload";
 import { invalidateProjectDeploymentCache } from "@/deployment/invalidate";
 import { formatDiscordLink, getProjectUrl, notifyDiscord } from "@/discord";
 import { boom } from "@/util/error";
@@ -16,9 +18,11 @@ import {
   type ResolvedIgnoreConfig,
 } from "../models/Project";
 import { ProjectUser } from "../models/ProjectUser";
-import { TeamUser } from "../models/TeamUser";
-import type { User } from "../models/User";
+import { Team } from "../models/Team";
+import { WebhookProject } from "../models/WebhookProject";
+import { transaction } from "../transaction";
 import { isValidPgBigInt } from "../util/biginteger";
+import { moveProjectTokens } from "./project-token";
 
 const RESERVED_PROJECT_NAMES = ["new", "settings"];
 
@@ -62,68 +66,94 @@ export const resolveProjectName = async (args: {
 };
 
 /**
- * Apply the project-visibility rules for a user to a `Project` query, returning
- * the filtered query — or `null` when the user can see no project at all, so the
- * caller can decide whether to throw or return an empty result.
- *
- * This is the single source of truth shared by the GraphQL API
- * (`Account.projects`, `getVisibleProjectIds`) and the public REST API
- * (`GET /accounts/{accountSlug}/projects`):
- * - a soft-deleted project is listed to nobody, staff included
- * - staff see every other project
- * - on a user account, only the owner
- * - on a team, owners/members see all; contributors see projects they are a
- *   contributor on (or that expose a default user level)
+ * Which projects of an account a viewer may see: every one, only those a team
+ * contributor was given, or none (`null`).
  */
-export function applyProjectVisibility<R>(
-  query: QueryBuilder<Project, R>,
-  args: { account: Account; user: { id: string; staff: boolean } },
-): QueryBuilder<Project, R> | null {
-  const { account, user } = args;
+export type ProjectVisibility =
+  | { type: "all" }
+  | { type: "contributor"; userId: string }
+  | null;
 
-  query.whereNull("projects.deletedAt");
+/**
+ * The project-visibility rules for a viewer, the single source of truth shared
+ * by the GraphQL API (`Account.projects`, `getVisibleProjectIds`) and the
+ * public REST API (`GET /accounts/{accountSlug}/projects`):
+ * - staff see every project
+ * - on a user account, only the owner
+ * - on a team, everyone but contributors sees all; contributors see projects
+ *   they are a contributor on (or that expose a default user level); a member
+ *   kept out by the team's SAML enforcement sees nothing
+ */
+export async function getProjectVisibility(args: {
+  account: Account;
+  auth: AuthViewer;
+}): Promise<ProjectVisibility> {
+  const { account, auth } = args;
 
   // Staff can view all projects
-  if (user.staff) {
-    return query;
+  if (auth.user.staff) {
+    return { type: "all" };
   }
 
   switch (account.type) {
     case "user":
-      return account.userId === user.id ? query : null;
+      return account.userId === auth.user.id ? { type: "all" } : null;
     case "team": {
-      const teamUserQuery = TeamUser.query().where({
-        teamId: account.teamId,
-        userId: user.id,
-      });
-      return query.where((qb) => {
-        // User is a team member or owner
-        qb.whereExists(
-          teamUserQuery
-            .select(1)
-            .clone()
-            .whereIn("userLevel", ["owner", "member"]),
-        ).orWhere((qb) => {
-          // User is a contributor
-          qb.whereExists(
-            teamUserQuery.select(1).clone().where("userLevel", "contributor"),
-          ).where((qb) => {
-            // And is a contributor to the project
-            qb.whereExists(
-              ProjectUser.query()
-                .select(1)
-                .whereRaw(`projects.id = project_users."projectId"`)
-                .where("userId", user.id),
-            )
-              // Or where there is a default user level set on the project
-              .orWhereNotNull("projects.defaultUserLevel");
-          });
-        });
-      });
+      invariant(account.teamId, "Team account has no team");
+      const access = await Team.getAccess(account.teamId, auth);
+      if (access.type !== "member") {
+        return null;
+      }
+      return access.userLevel === "contributor"
+        ? { type: "contributor", userId: auth.user.id }
+        : { type: "all" };
     }
     default:
       return assertNever(account.type);
   }
+}
+
+/**
+ * Restrict a `Project` query to the projects a viewer may see. A soft-deleted
+ * project is listed to nobody, staff included.
+ */
+export function applyProjectVisibility<R>(
+  query: QueryBuilder<Project, R>,
+  visibility: NonNullable<ProjectVisibility>,
+): QueryBuilder<Project, R> {
+  query.whereNull("projects.deletedAt");
+  switch (visibility.type) {
+    case "all":
+      return query;
+    case "contributor":
+      return query.where((qb) => {
+        // A contributor to the project
+        qb.whereExists(
+          ProjectUser.query()
+            .select(1)
+            .whereRaw(`projects.id = project_users."projectId"`)
+            .where("userId", visibility.userId),
+        )
+          // Or where there is a default user level set on the project
+          .orWhereNotNull("projects.defaultUserLevel");
+      });
+    default:
+      return assertNever(visibility);
+  }
+}
+
+/**
+ * The ids of the projects of an account a viewer may see.
+ */
+export async function queryVisibleProjectIds(
+  accountId: string,
+  visibility: NonNullable<ProjectVisibility>,
+): Promise<string[]> {
+  const rows = await applyProjectVisibility(
+    Project.query().where("accountId", accountId).select("projects.id"),
+    visibility,
+  );
+  return rows.map((row) => row.id);
 }
 
 /**
@@ -136,45 +166,21 @@ export function applyProjectVisibility<R>(
  */
 export async function getRestrictedVisibleProjectIds(args: {
   account: Account;
-  user: { id: string; staff: boolean };
+  auth: AuthViewer;
 }): Promise<string[] | null> {
-  const { account, user } = args;
-  if (user.staff) {
+  const visibility = await getProjectVisibility(args);
+  if (!visibility) {
+    throw boom(403, "You do not have access to this account.");
+  }
+  if (visibility.type === "all") {
     return null;
   }
-  switch (account.type) {
-    case "user": {
-      if (account.userId !== user.id) {
-        throw boom(403, "You do not have access to this account.");
-      }
-      return null;
-    }
-    case "team": {
-      const teamUser = await TeamUser.query()
-        .select("userLevel")
-        .findOne({ teamId: account.teamId, userId: user.id });
-      if (!teamUser) {
-        throw boom(403, "You do not have access to this account.");
-      }
-      if (teamUser.userLevel !== "contributor") {
-        return null;
-      }
-      const query = applyProjectVisibility(
-        Project.query().where("accountId", account.id).select("projects.id"),
-        args,
-      );
-      invariant(query, "A team member always has a visibility query");
-      const rows = await query;
-      return rows.map((row) => row.id);
-    }
-    default:
-      return assertNever(account.type);
-  }
+  return queryVisibleProjectIds(args.account.id, visibility);
 }
 
 /**
- * Query the projects of an account visible to a user, most recently active
- * first (latest created project or build). Returns `null` when the user can
+ * Query the projects of an account visible to a viewer, most recently active
+ * first (latest created project or build). Returns `null` when the viewer can
  * see no project at all. Callers apply their own pagination.
  *
  * Shared by the GraphQL API (`Account.projects`) and the public REST API
@@ -183,8 +189,11 @@ export async function getRestrictedVisibleProjectIds(args: {
  */
 export function queryAccountProjects(args: {
   account: Account;
-  user: { id: string; staff: boolean };
+  visibility: ProjectVisibility;
 }): QueryBuilder<Project, Project[]> | null {
+  if (!args.visibility) {
+    return null;
+  }
   return applyProjectVisibility(
     Project.query()
       .where("accountId", args.account.id)
@@ -192,16 +201,12 @@ export function queryAccountProjects(args: {
       .orderByRaw(
         `greatest(projects."createdAt", (select max("createdAt") from builds where builds."projectId" = projects.id)) desc`,
       ),
-    args,
+    args.visibility,
   );
 }
 
 /** Where a project creation originated, used in the creation notification. */
-export type ProjectCreationSource =
-  | "GitHub"
-  | "GitLab"
-  | "Cursor Origin"
-  | null;
+export type ProjectCreationSource = "GitHub" | "GitLab" | "Grok Origin" | null;
 
 /**
  * Create a project owned by the given account.
@@ -217,11 +222,11 @@ export type ProjectCreationSource =
  */
 export async function createProject(input: {
   account: Account;
-  user: User;
+  auth: AuthViewer;
   name: string;
   source?: ProjectCreationSource;
 }): Promise<Project> {
-  const permissions = await input.account.$getPermissions(input.user);
+  const permissions = await input.account.$getPermissions(input.auth);
   if (!permissions.includes("admin")) {
     throw boom(
       403,
@@ -243,7 +248,7 @@ export async function createProject(input: {
   await notifyProjectCreation({
     project,
     account: input.account,
-    email: input.user.email,
+    email: input.auth.user.email,
     source: input.source ?? null,
   });
 
@@ -259,9 +264,9 @@ export async function createProject(input: {
  */
 export async function assertProjectAdmin(args: {
   project: Project;
-  user: User;
+  auth: AuthViewer;
 }): Promise<void> {
-  const permissions = await args.project.$getPermissions(args.user);
+  const permissions = await args.project.$getPermissions(args.auth);
   if (!permissions.includes("admin")) {
     throw boom(403, "You are not an administrator of this project.");
   }
@@ -301,8 +306,10 @@ export type UpdateProjectInput = {
   awaitingReviewStatus?: Project["awaitingReviewStatus"] | undefined;
   defaultUserLevel?: Project["defaultUserLevel"] | undefined;
   ignoreConfig?: ResolvedIgnoreConfig | null | undefined;
+  diffConfig?: DiffConfig | null | undefined;
   deploymentEnabled?: boolean | undefined;
   deploymentAuth?: DeploymentAuth | undefined;
+  githubDeploymentEnabled?: boolean | undefined;
   githubActionsOidcEnabled?: boolean | undefined;
   tokenlessAuthEnabled?: boolean | undefined;
 };
@@ -317,7 +324,7 @@ export type UpdateProjectInput = {
  */
 export async function updateProject(args: {
   project: Project;
-  user: User;
+  auth: AuthViewer;
   input: UpdateProjectInput;
 }): Promise<Project> {
   const { project, input } = args;
@@ -367,11 +374,22 @@ export async function updateProject(args: {
       : null;
   }
 
+  if (input.diffConfig !== undefined) {
+    data.diffConfig = input.diffConfig && normalizeDiffConfig(input.diffConfig);
+  }
+
   if (
     typeof input.deploymentEnabled === "boolean" &&
     project.deploymentEnabled !== input.deploymentEnabled
   ) {
     data.deploymentEnabled = input.deploymentEnabled;
+  }
+
+  if (
+    typeof input.githubDeploymentEnabled === "boolean" &&
+    project.githubDeploymentEnabled !== input.githubDeploymentEnabled
+  ) {
+    data.githubDeploymentEnabled = input.githubDeploymentEnabled;
   }
 
   if (
@@ -390,9 +408,10 @@ export async function updateProject(args: {
 
   if (input.deploymentAuth != null) {
     if (input.deploymentAuth === "private") {
-      await project.$fetchGraph("account", { skipFetched: true });
-      invariant(project.account, "account not fetched");
-      if (project.account.type !== "team") {
+      const { account } = await project.$fetchGraph("account", {
+        skipFetched: true,
+      });
+      if (account.type !== "team") {
         throw boom(400, "All deployments protection requires a team.", {
           field: "deploymentAuth",
         });
@@ -476,24 +495,39 @@ async function resolveAvailableProjectName(args: {
 /**
  * Move a project to another account, optionally renaming it on the way.
  *
- * The acting user must administer both the project and the account receiving
- * it: without the second check, an admin of a project could push it onto any
- * team whose id they could guess.
+ * Team members administer the team's projects, but only its owners may hand
+ * one to another account. The destination must be administered too: otherwise
+ * an admin of a project could push it onto any team whose id they could guess.
  */
 export async function transferProject(args: {
   project: Project;
-  user: User;
+  auth: AuthViewer;
   targetAccount: Account;
   name: string;
 }): Promise<Project> {
-  const { project, user, targetAccount, name } = args;
-  await assertProjectAdmin({ project, user });
+  const { project, auth, targetAccount, name } = args;
+  await assertProjectAdmin({ project, auth });
 
   if (project.accountId === targetAccount.id) {
     throw boom(400, "Project is already owned by this account.");
   }
 
-  const targetPermissions = await targetAccount.$getPermissions(user);
+  const { account: previousAccount } = await project.$fetchGraph("account", {
+    skipFetched: true,
+  });
+  // Read before patching: `patchAndFetch` mutates the instance in place.
+  const previousName = project.name;
+
+  const [previousPermissions, targetPermissions] = await Promise.all([
+    previousAccount.$getPermissions(auth),
+    targetAccount.$getPermissions(auth),
+  ]);
+  if (!previousPermissions.includes("admin")) {
+    throw boom(
+      403,
+      "You are not an owner of this project's team. Ask an owner to transfer it.",
+    );
+  }
   if (!targetPermissions.includes("admin")) {
     throw boom(
       403,
@@ -506,28 +540,32 @@ export async function transferProject(args: {
     accountId: targetAccount.id,
   });
 
-  // Capture the source account id and name before patching: `patchAndFetch`
-  // mutates the instance in place, overwriting both.
-  const previousAccountId = project.accountId;
-  const previousName = project.name;
-
-  const [previousAccount, transferredProject] = await Promise.all([
-    Account.query().findById(previousAccountId),
-    project.$query().patchAndFetch({
+  const transferredProject = await transaction(async (trx) => {
+    const transferredProject = await project.$query(trx).patchAndFetch({
       accountId: targetAccount.id,
       name: resolvedName,
-    }),
-  ]);
-
-  if (previousAccount) {
-    await notifyProjectTransfer({
-      project: transferredProject,
-      previousAccount,
-      previousName,
-      targetAccount,
-      email: user.email,
     });
-  }
+    await Promise.all([
+      moveProjectTokens({
+        projectId: project.id,
+        fromAccountId: previousAccount.id,
+        toAccountId: targetAccount.id,
+        trx,
+      }),
+      // A link to the account the project leaves is inert while the project
+      // is away (see `querySubscribedWebhooks`), but would revive if it came back.
+      WebhookProject.query(trx).where("projectId", project.id).delete(),
+    ]);
+    return transferredProject;
+  });
+
+  await notifyProjectTransfer({
+    project: transferredProject,
+    previousAccount,
+    previousName,
+    targetAccount,
+    email: auth.user.email,
+  });
 
   return transferredProject;
 }

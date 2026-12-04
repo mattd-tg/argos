@@ -15,7 +15,7 @@ import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from "recharts";
 import { AuthGuard } from "@/containers/AuthGuard";
 import type { DocumentType } from "@/gql";
 import { graphql } from "@/gql";
-import { Alert, AlertText, AlertTitle } from "@/ui/Alert";
+import { Alert, AlertText } from "@/ui/Alert";
 import { Button, ButtonIcon } from "@/ui/Button";
 import { ChartCard } from "@/ui/ChartCard";
 import type { ChartConfig } from "@/ui/Charts";
@@ -33,7 +33,6 @@ import {
   PageHeader,
   PageHeaderContent,
 } from "@/ui/Layout";
-import { Link } from "@/ui/Link";
 import { Loader } from "@/ui/Loader";
 import { SortHeader, type SortDirection } from "@/ui/SortHeader";
 import { StatTile, StatTileGroup } from "@/ui/StatTile";
@@ -41,7 +40,8 @@ import { Time } from "@/ui/Time";
 import { Tooltip } from "@/ui/Tooltip";
 
 import { PRO_MONTHLY_PRICE, PRO_PLAN_NAME } from "./pricing";
-import { StripeCustomerLink } from "./stripe";
+import { StaffAccessRestricted } from "./StaffAccessRestricted";
+import { StaffTeamCell } from "./StaffTeamCell";
 
 /**
  * Read from the backend's Stripe invoice mirror — this page is the query's
@@ -57,25 +57,36 @@ const StaffRevenueQuery = graphql(`
           revenue
           teamsCount
           foreignRevenue
+          fixedRateRevenue
         }
         yearlyPlans {
           revenue
           teamsCount
           foreignRevenue
+          fixedRateRevenue
+        }
+        annualOverage {
+          revenue
+          teamsCount
+          foreignRevenue
+          fixedRateRevenue
         }
         githubPlans {
           revenue
           teamsCount
           foreignRevenue
+          fixedRateRevenue
         }
       }
       projection {
         revenue
         monthlyPlans
         yearlyPlans
+        annualOverage
         githubPlans
         estimated
       }
+      fixedEurPerUsd
       yearlyContracts {
         slug
         name
@@ -101,7 +112,6 @@ const StaffRevenueQuery = graphql(`
             amount
             currency
           }
-          monthlyAdditionalCost
           projectedScreenshotsCount
           projectedAdditionalCost
         }
@@ -167,7 +177,10 @@ const CURRENT_MONTHLY_HINT =
   "This month's invoices so far, ex-tax, net of credit notes.";
 
 const YEARLY_HINT =
-  "Annual contracts amortized, day by day, over the months they cover, with the overage their terms have run up. In €.";
+  "Annual contracts amortized, day by day, over the months they cover. An upsell counts over the whole contract year. In €.";
+
+const ANNUAL_OVERAGE_HINT =
+  "Usage past the quota of annual contracts, invoiced at the renewal, in the month it was invoiced. Ex-tax, net of credit notes.";
 
 const GITHUB_HINT =
   "The month's Marketplace subscriptions at list price, billed by GitHub rather than invoiced by Argos.";
@@ -340,18 +353,30 @@ const COMPACT_SCREENSHOTS_FORMAT = new Intl.NumberFormat(PAGE_LOCALE, {
   signDisplay: "always",
 });
 
-/** The figures behind a half, appended to its tooltip. */
-function getSplitNote(split: Split): string {
+/** How a dollar is written beside the euros it converts into. */
+const EUR_PER_USD_FORMAT = new Intl.NumberFormat(PAGE_LOCALE, {
+  style: "currency",
+  currency: "EUR",
+  maximumFractionDigits: 4,
+});
+
+/** The figures behind a band, appended to its tooltip. */
+function getSplitNote(split: Split, fixedEurPerUsd: number): string {
   const teams = ` ${split.teamsCount} ${split.teamsCount === 1 ? "team" : "teams"}.`;
   // Named only when there is some: on an all-euro month the caveat would be
   // noise, and on a month with dollars in it the reader has to know part of
-  // the total went through the fixed rate.
+  // the total went through a conversion.
   const foreign =
     split.foreignRevenue > 0
-      ? ` ${formatEuros(split.foreignRevenue)} of it was invoiced in dollars, converted at a fixed rate.`
+      ? ` ${formatEuros(split.foreignRevenue)} of it was invoiced in dollars, converted at the rate Stripe settled it at.`
+      : "";
+  // The one figure here that rests on a rate of ours rather than Stripe's.
+  const fixed =
+    split.fixedRateRevenue > 0
+      ? ` ${formatEuros(split.fixedRateRevenue)} of that had no Stripe rate to read, and was converted at a fixed ${EUR_PER_USD_FORMAT.format(fixedEurPerUsd)} per dollar.`
       : "";
 
-  return `${teams}${foreign}`;
+  return `${teams}${foreign}${fixed}`;
 }
 
 /**
@@ -401,33 +426,47 @@ function SplitAmount(props: {
 /**
  * Where a month's amount comes from, under the amount.
  *
- * The two intervals rather than any other cut: they are the two things this
- * computes differently — one reads the month's invoices, the other spreads a
- * year's — so they are what a reader has to be able to take apart.
+ * The bands rather than any other cut: they are the things this computes
+ * differently (one reads the month's invoices, one spreads a year's), so
+ * they are what a reader has to be able to take apart.
  */
-function MonthSplit(props: { month: RevenueMonth; monthlyHint: string }) {
-  const { month, monthlyHint } = props;
+function MonthSplit(props: {
+  month: RevenueMonth;
+  monthlyHint: string;
+  fixedEurPerUsd: number;
+}) {
+  const { month, monthlyHint, fixedEurPerUsd } = props;
 
   return (
     <>
       <SplitAmount
         amount={month.monthlyPlans.revenue}
         label="Monthly"
-        tooltip={`${monthlyHint}${getSplitNote(month.monthlyPlans)}`}
+        tooltip={`${monthlyHint}${getSplitNote(month.monthlyPlans, fixedEurPerUsd)}`}
       />
       {" · "}
       <SplitAmount
         amount={month.yearlyPlans.revenue}
         label="Yearly"
-        tooltip={`${YEARLY_HINT}${getSplitNote(month.yearlyPlans)}`}
+        tooltip={`${YEARLY_HINT}${getSplitNote(month.yearlyPlans, fixedEurPerUsd)}`}
       />
+      {month.annualOverage.revenue > 0 ? (
+        <>
+          {" · "}
+          <SplitAmount
+            amount={month.annualOverage.revenue}
+            label="Annual overage"
+            tooltip={`${ANNUAL_OVERAGE_HINT}${getSplitNote(month.annualOverage, fixedEurPerUsd)}`}
+          />
+        </>
+      ) : null}
       {month.githubPlans.revenue > 0 ? (
         <>
           {" · "}
           <SplitAmount
             amount={month.githubPlans.revenue}
             label="GitHub"
-            tooltip={`${GITHUB_HINT}${getSplitNote(month.githubPlans)}`}
+            tooltip={`${GITHUB_HINT}${getSplitNote(month.githubPlans, fixedEurPerUsd)}`}
           />
         </>
       ) : null}
@@ -451,14 +490,24 @@ function ProjectionSplit(props: { projection: RevenueProjection }) {
       <SplitAmount
         amount={projection.monthlyPlans}
         label="Monthly"
-        tooltip={`This month's invoices, plus ${formatEuros(projection.estimated)} the cycles have not raised yet — what the subscriptions still to be billed have run up so far. A floor: their usage keeps accruing until the cycle closes.`}
+        tooltip={`This month's invoices, plus ${formatEuros(projection.estimated)} the cycles have not raised yet: what the subscriptions still to be billed have run up so far. A floor: their usage keeps accruing until the cycle closes.`}
       />
       {" · "}
       <SplitAmount
         amount={projection.yearlyPlans}
         label="Yearly"
-        tooltip="A whole month of the annual contracts and their overage, where the card beside this one counts only the days that have gone by."
+        tooltip="A whole month of the annual contracts, where the card beside this one counts only the days that have gone by."
       />
+      {projection.annualOverage > 0 ? (
+        <>
+          {" · "}
+          <SplitAmount
+            amount={projection.annualOverage}
+            label="Annual overage"
+            tooltip="The overage the renewals invoiced this month so far. Nothing of it is projected."
+          />
+        </>
+      ) : null}
       {projection.githubPlans > 0 ? (
         <>
           {" · "}
@@ -479,9 +528,11 @@ function RevenueCards(props: {
   months: readonly RevenueMonth[] | null;
   /** Where the running month is heading. Null while loading. */
   projection: RevenueProjection | null;
+  /** The fixed rate a conversion falls back to. Null while loading. */
+  fixedEurPerUsd: number | null;
   error: Error | null;
 }) {
-  const { months, projection, error } = props;
+  const { months, projection, fixedEurPerUsd, error } = props;
 
   // The last two are the only ones the cards read, whatever the window.
   const currentMonth = months?.at(-1) ?? null;
@@ -521,8 +572,12 @@ function RevenueCards(props: {
         locales={PAGE_LOCALE}
         hint={
           unavailable ??
-          (lastMonth ? (
-            <MonthSplit month={lastMonth} monthlyHint={LAST_MONTHLY_HINT} />
+          (lastMonth && fixedEurPerUsd !== null ? (
+            <MonthSplit
+              month={lastMonth}
+              monthlyHint={LAST_MONTHLY_HINT}
+              fixedEurPerUsd={fixedEurPerUsd}
+            />
           ) : (
             HINT_PLACEHOLDER
           ))
@@ -540,10 +595,11 @@ function RevenueCards(props: {
         locales={PAGE_LOCALE}
         hint={
           unavailable ??
-          (currentMonth ? (
+          (currentMonth && fixedEurPerUsd !== null ? (
             <MonthSplit
               month={currentMonth}
               monthlyHint={CURRENT_MONTHLY_HINT}
+              fixedEurPerUsd={fixedEurPerUsd}
             />
           ) : (
             HINT_PLACEHOLDER
@@ -574,13 +630,15 @@ function RevenueCards(props: {
 
 /**
  * The series, in a fixed order with fixed colours: the monthly book keeps its
- * colour whether it is the larger half or not, so a month where the halves
- * cross over does not repaint the chart. Pink for the monthly book, violet —
- * the app's accent — for the annual one, grass for the Marketplace rate.
+ * colour whether it is the larger band or not, so a month where the bands
+ * cross over does not repaint the chart. Pink for the monthly book, violet
+ * (the app's accent) for the annual one, amber for the overage the annual
+ * renewals bill, grass for the Marketplace rate.
  */
 const CHART_SERIES = [
   { key: "monthly", label: "Monthly plans", color: "var(--pink-9)" },
   { key: "yearly", label: "Yearly plans", color: "var(--violet-9)" },
+  { key: "annualOverage", label: "Annual overage", color: "var(--amber-9)" },
   { key: "github", label: "GitHub Marketplace", color: "var(--grass-9)" },
 ] as const;
 
@@ -600,7 +658,7 @@ const CHART_CONFIG: ChartConfig = Object.fromEntries(
  * carries a slope where twelve separate bars make the reader measure heights
  * against each other.
  *
- * The tooltip totals the three bands, the stack's own height — the same figure
+ * The tooltip totals the bands, the stack's own height: the same figure
  * the cards state, Marketplace included: what a month was worth is what it was
  * worth, whoever raised the bill.
  */
@@ -609,6 +667,7 @@ function RevenueChart(props: { months: readonly RevenueMonth[] }) {
     month: month.month,
     monthly: month.monthlyPlans.revenue,
     yearly: month.yearlyPlans.revenue,
+    annualOverage: month.annualOverage.revenue,
     github: month.githubPlans.revenue,
   }));
 
@@ -797,7 +856,7 @@ function MonthTeamsTable(props: { teams: readonly MonthTeam[] }) {
 
   return (
     <div className="bg-app overflow-x-auto rounded-sm border">
-      <table className="w-full table-fixed border-collapse">
+      <table className="w-full min-w-256 table-fixed border-collapse">
         <thead>
           <tr className="text-low border-b text-xs font-semibold">
             <th className="w-[5%] px-4 py-3 text-right">#</th>
@@ -895,19 +954,14 @@ function MonthTeamsTable(props: { teams: readonly MonthTeam[] }) {
                   {teamIndex + 1}
                 </td>
                 <td className="px-4 py-2.5 text-left">
-                  <div className="flex items-center gap-2">
-                    <Link href={`/${team.slug}`}>{team.name ?? team.slug}</Link>
-                    <StripeCustomerLink
-                      stripeCustomerId={team.stripeCustomerId}
-                    />
-                  </div>
+                  <StaffTeamCell team={team} />
                 </td>
                 <td className="px-4 py-2.5 text-right tabular-nums">
                   {planPrice ? formatInvoiceAmount(planPrice) : null}
                 </td>
                 <td className="px-4 py-2.5 text-right tabular-nums">
                   {team.currency === null ? (
-                    <span className="text-low">—</span>
+                    <span className="text-low">-</span>
                   ) : expectedAt ? (
                     // The grey the row is written in says the amount was not
                     // invoiced; what it is made of takes a sentence, so it is
@@ -951,7 +1005,7 @@ function MonthTeamsTable(props: { teams: readonly MonthTeam[] }) {
                   {expectedAt ? (
                     DATE_FORMAT.format(expectedAt)
                   ) : newestInvoice === null ? (
-                    <span className="text-low">—</span>
+                    <span className="text-low">-</span>
                   ) : team.invoices.length === 1 ? (
                     DATE_FORMAT.format(new Date(newestInvoice.invoicedAt))
                   ) : (
@@ -1040,7 +1094,7 @@ function HistoryRow(props: {
         </td>
         <td className="p-4 text-right text-sm tabular-nums">
           {percent === null ? (
-            <span className="text-low">—</span>
+            <span className="text-low">-</span>
           ) : (
             <span
               className={percent < 0 ? "text-danger-low" : "text-success-low"}
@@ -1058,7 +1112,7 @@ function HistoryRow(props: {
               month.monthlyPlans.revenue / month.monthlyPlans.teamsCount,
             )
           ) : (
-            <span className="text-low">—</span>
+            <span className="text-low">-</span>
           )}
         </td>
         <td className="p-4 text-right text-sm">
@@ -1211,7 +1265,7 @@ function ContractUsageCell(props: { usage: ContractUsage | null }) {
   if (!usage) {
     return (
       <td className="p-4 text-right text-sm tabular-nums">
-        <span className="text-low">—</span>
+        <span className="text-low">-</span>
       </td>
     );
   }
@@ -1284,7 +1338,7 @@ function ContractPlanCell(props: { contract: YearlyContract }) {
       ) : (
         // Invoices in more than one currency have no single original amount;
         // the monthly rate beside this one still holds.
-        <span className="text-low">—</span>
+        <span className="text-low">-</span>
       )}
     </Hint>
   );
@@ -1309,7 +1363,7 @@ function ContractPlanCell(props: { contract: YearlyContract }) {
         <div>
           <Hint
             className="text-warning-low"
-            content="Raised, not yet paid. Counted — expected to clear."
+            content="Raised, not yet paid. Counted, since it is expected to clear."
           >
             Awaiting payment
           </Hint>
@@ -1337,41 +1391,21 @@ function ContractToDateAmount(props: {
 
   return (
     <Hint
-      content={`${CONTRACT_PRICE_FORMAT.format(contract.amount + (contract.usage?.additionalCost ?? 0))} at the fixed rate.`}
+      content={`${CONTRACT_PRICE_FORMAT.format(contract.amount + (contract.usage?.additionalCost ?? 0))} in euros.`}
     >
       {label}
     </Hint>
   );
 }
 
-/**
- * What the contract adds to the month: its own share of it, plus what a month
- * of the term's usage has been worth.
- */
-function ContractPerMonthCell(props: {
-  contract: YearlyContract;
-  usage: ContractUsage | null;
-}) {
-  const { contract, usage } = props;
-
-  if (contract.amount === null) {
-    return (
-      <td className="p-4 text-right text-sm tabular-nums">
-        <span className="text-low">—</span>
-      </td>
-    );
-  }
-
-  const overage = usage?.monthlyAdditionalCost ?? 0;
+/** What the contract is worth per month: its invoices over the months they cover. */
+function ContractPerMonthCell(props: { contract: YearlyContract }) {
+  const { contract } = props;
 
   return (
     <td className="p-4 text-right text-sm tabular-nums">
-      {usage && overage > 0 ? (
-        <Hint
-          content={`${CONTRACT_PRICE_FORMAT.format(contract.monthlyRevenue)} of contract + ${CONTRACT_PRICE_FORMAT.format(overage)} of overage, averaged over the ${SHARE_FORMAT.format(getElapsedShare(usage))} of the term gone by.`}
-        >
-          {CONTRACT_PRICE_FORMAT.format(contract.monthlyRevenue + overage)}
-        </Hint>
+      {contract.amount === null ? (
+        <span className="text-low">-</span>
       ) : (
         CONTRACT_PRICE_FORMAT.format(contract.monthlyRevenue)
       )}
@@ -1424,16 +1458,11 @@ function ContractRow(props: { contract: YearlyContract; index: number }) {
 
   return (
     <tr className={clsx(index % 2 === 0 ? "bg-app" : "bg-subtle", "border-b")}>
-      <td className="p-4 text-left text-sm font-medium">
-        <div className="flex items-center gap-2">
-          <Link href={`/${contract.slug}`}>
-            {contract.name ?? contract.slug}
-          </Link>
-          <StripeCustomerLink stripeCustomerId={contract.stripeCustomerId} />
-        </div>
+      <td className="p-4 text-left text-sm">
+        <StaffTeamCell team={contract} />
       </td>
       <ContractPlanCell contract={contract} />
-      <ContractPerMonthCell contract={contract} usage={contract.usage} />
+      <ContractPerMonthCell contract={contract} />
       <ContractUsageCell usage={contract.usage} />
       <ContractAtRenewalCell usage={contract.usage} />
       {/* How long the term has left: what the quota resets in, and the stretch
@@ -1445,7 +1474,7 @@ function ContractRow(props: { contract: YearlyContract; index: number }) {
         {contract.usage ? (
           <Time date={contract.usage.periodEndsAt} />
         ) : (
-          <span className="text-low">—</span>
+          <span className="text-low">-</span>
         )}
       </td>
     </tr>
@@ -1460,21 +1489,15 @@ function ContractRow(props: { contract: YearlyContract; index: number }) {
  * seeing each one's renewal — including the contracts that contributed
  * nothing, which the total alone would hide.
  *
- * The amounts carry the overage the terms have run up, which no invoice
- * accounts for yet, so they read above the yearly band on the cards. That is
- * the point: the cards report what was invoiced, and a contract is worth what
- * it was sold for plus what its usage ran past the quota.
+ * Per month is each contract over the months it covers, a year's term being
+ * its total over twelve. The yearly band on the cards spreads the same
+ * invoices by the day instead, so a month of 30 days reads a little under the
+ * table, and the running month only as far as it has gone.
  */
 function YearlyContracts(props: { contracts: readonly YearlyContract[] }) {
   const { contracts } = props;
-  // Summed from what each contract contributes rather than divided by twelve:
-  // the months are amortized over the stretch each invoice pays for, and an
-  // upsell sold for five months is not a twelfth of anything.
   const monthlyTotal = contracts.reduce(
-    (sum, contract) =>
-      sum +
-      contract.monthlyRevenue +
-      (contract.usage?.monthlyAdditionalCost ?? 0),
+    (sum, contract) => sum + contract.monthlyRevenue,
     0,
   );
   // What the annual book is on course to bill past its quotas by the time the
@@ -1503,7 +1526,7 @@ function YearlyContracts(props: { contracts: readonly YearlyContract[] }) {
                   </Hint>
                 </th>
                 <th className="w-[14%] px-4 py-3 text-right">
-                  <Hint content="What it adds to this month, in euros — contract plus overage.">
+                  <Hint content="The contract over the months it covers, in euros: a year's term is its total over twelve.">
                     Per month
                   </Hint>
                 </th>
@@ -1568,13 +1591,7 @@ function StaffRevenuePage() {
   if (isForbidden) {
     return (
       <PageContainer>
-        <Alert>
-          <AlertTitle>Access restricted</AlertTitle>
-          <AlertText>This page is only available to staff users.</AlertText>
-          <AlertText>
-            <Link href="/teams">Go to your teams</Link>
-          </AlertText>
-        </Alert>
+        <StaffAccessRestricted />
       </PageContainer>
     );
   }
@@ -1589,6 +1606,7 @@ function StaffRevenuePage() {
       <RevenueCards
         months={months}
         projection={projection}
+        fixedEurPerUsd={data?.staffRevenue.fixedEurPerUsd ?? null}
         error={error ?? null}
       />
       {months && contracts ? (

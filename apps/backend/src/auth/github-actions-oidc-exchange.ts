@@ -43,6 +43,15 @@ function assertOptionalCommitClaimMatchesInput(
   }
 }
 
+/**
+ * On a `pull_request` run, `sha` is the test merge commit GitHub builds from
+ * `refs/pull/<number>/merge`, not the head of the pull request.
+ */
+function getPullRequestNumberFromRef(ref: string | undefined): number | null {
+  const match = ref?.match(/^refs\/pull\/(\d+)\/merge$/);
+  return match?.[1] ? Number(match[1]) : null;
+}
+
 export async function exchangeGitHubActionsOidcToken(
   input: GitHubActionsOidcExchangeInput,
 ) {
@@ -56,8 +65,6 @@ export async function exchangeGitHubActionsOidcToken(
   if (!repository) {
     throw boom(401, "No Argos project is linked to this GitHub repository.");
   }
-
-  invariant(repository.projects, "Relation `projects` not loaded");
 
   // Deleted rows keep their repository link, and one left in would shadow the
   // live project as "multiple projects found" — which no caller of this
@@ -94,5 +101,6 @@ export async function exchangeGitHubActionsOidcToken(
     projectId: project.id,
     source: "github-actions-oidc",
     sha: claims.sha ?? null,
+    pullRequestNumber: getPullRequestNumberFromRef(claims.ref),
   });
 }

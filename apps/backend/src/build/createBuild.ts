@@ -1,8 +1,10 @@
-import { assertNever } from "@argos/util/assertNever";
 import { invariant } from "@argos/util/invariant";
 
+import { assertAccountHasCapacity } from "@/account/capacity";
+import type { AuthProjectSource } from "@/auth/payload";
 import { pushBuildNotification } from "@/build-notification";
-import { checkIsPartialBuild } from "@/build/partial";
+import { getBuildCommitSha } from "@/build/commit";
+import { recordBuildCommit, type CommitDetails } from "@/commit/record";
 import { transaction } from "@/database";
 import {
   Build,
@@ -12,18 +14,17 @@ import {
   ScreenshotBucket,
 } from "@/database/models";
 import { subscribeBuildPullRequestCreator } from "@/database/services/build-notification-subscription";
-import { checkIsBlockedBySpendLimit } from "@/database/services/spend-limit";
 import { getOrCreatePullRequest } from "@/github-pull-request/create";
 import {
   getOrCreateOriginPullRequest,
   resolveOriginPullRequestNumber,
 } from "@/origin-pull-request";
-import { endTrialToUnlockUsage } from "@/stripe";
 import { boom } from "@/util/error";
 import { redisLock } from "@/util/redis";
 
 export async function createBuild(params: {
   project: Project;
+  authSource: AuthProjectSource;
   commit: string;
   branch: string;
   buildName: string | null;
@@ -42,75 +43,12 @@ export async function createBuild(params: {
   runAttempt: number | null;
   skipped: boolean | null;
   subset: boolean;
+  commitDetails: CommitDetails | null;
 }) {
-  const account = await params.project.$relatedQuery("account");
-  invariant(account, "Account should be fetched");
-
-  const manager = account.$getSubscriptionManager();
-  const [plan, outOfCapacityReason, isBlockedBySpendLimit] = await Promise.all([
-    manager.getPlan(),
-    manager.checkIsOutOfCapacity(),
-    checkIsBlockedBySpendLimit(account),
-  ]);
-
-  if (account.type === "team" && !plan) {
-    throw boom(
-      402,
-      `Build rejected: subscribe to a Pro plan to use Team features.`,
-    );
-  }
-
-  switch (outOfCapacityReason) {
-    case null: {
-      break;
-    }
-    case "trialing": {
-      // The screenshots consumed during a trial period are never billed by
-      // Stripe. Once the included ones are exhausted, the trial is ended to
-      // make the usage billable, which also starts a fresh billing period.
-      const trialEnded = await endTrialToUnlockUsage(account);
-      if (trialEnded) {
-        break;
-      }
-      throw boom(
-        402,
-        `You have reached the maximum screenshot capacity of your ${plan ? `${plan.displayName} Plan` : "Plan"} trial. Please upgrade your Plan.`,
-      );
-    }
-    case "flat-rate":
-      throw boom(
-        402,
-        `You have reached the maximum screenshot capacity included in your ${plan ? `${plan.displayName} Plan` : "Plan"}. Please upgrade your Plan.`,
-      );
-    default:
-      assertNever(outOfCapacityReason);
-  }
-
-  if (isBlockedBySpendLimit) {
-    const spendLimit = account.meteredSpendLimitByPeriod;
-    invariant(
-      spendLimit !== null,
-      "If we are over the spend limit, it should be set",
-    );
-    const subscription = await manager.getActiveSubscription();
-    invariant(
-      subscription,
-      "A subscription should be active if we are over the spend limit",
-    );
-    const currency = subscription.currency;
-    invariant(
-      currency,
-      "A currency should be set if we are over the spend limit",
-    );
-    const formatter = new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency,
-    });
-    throw boom(
-      402,
-      `You have reached the spend limit of ${formatter.format(spendLimit)} for this billing period. Ask a owner to update the limit in your Team settings.`,
-    );
-  }
+  const { account } = await params.project.$fetchGraph("account", {
+    skipFetched: true,
+  });
+  await assertAccountHasCapacity(account, "Build");
 
   const buildName = params.buildName || "default";
   const mode = params.mode ?? "ci";
@@ -125,7 +63,18 @@ export async function createBuild(params: {
     );
   }
 
-  const [pullRequest, originPullRequest, mergeQueuePullRequests, isPartial] =
+  const commitSha = getBuildCommitSha(
+    { prHeadCommit: params.prHeadCommit },
+    { commit: params.commit },
+  );
+  if (params.commitDetails && params.commitDetails.sha !== commitSha) {
+    throw boom(
+      400,
+      "`commitDetails.sha` must be `prHeadCommit` when it is set, `commit` otherwise",
+    );
+  }
+
+  const [pullRequest, originPullRequest, mergeQueuePullRequests] =
     await Promise.all([
       (async () => {
         if (!params.prNumber) {
@@ -185,12 +134,6 @@ export async function createBuild(params: {
           ),
         );
       })(),
-      checkIsPartialBuild({
-        ciProvider: params.ciProvider ?? null,
-        project: params.project,
-        runAttempt: params.runAttempt ?? null,
-        runId: params.runId ?? null,
-      }),
     ]);
 
   const build = await redisLock.acquire(
@@ -229,9 +172,9 @@ export async function createBuild(params: {
           argosSdk: params.argosSdk,
           runId: params.runId,
           runAttempt: params.runAttempt,
-          partial: isPartial,
           type: params.skipped ? "skipped" : null,
           subset: params.subset,
+          authSource: params.authSource,
         });
 
         if (mergeQueuePullRequests.length > 0) {
@@ -248,6 +191,12 @@ export async function createBuild(params: {
     },
     { timeout: 40_000 }, // 40 seconds
   );
+
+  await recordBuildCommit({
+    project: params.project,
+    sha: commitSha,
+    details: params.commitDetails,
+  });
 
   if (pullRequest) {
     await subscribeBuildPullRequestCreator({

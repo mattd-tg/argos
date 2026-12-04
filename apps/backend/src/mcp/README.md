@@ -22,7 +22,12 @@ OpenAPI document and dispatched through the existing API stack:
    using the same predicate, so docs and tools can never disagree.
 2. **Registration** (`server.ts`) — tools are registered on an SDK `McpServer`
    with their Zod schemas; the SDK converts them to JSON Schema for
-   `tools/list` and validates arguments and structured results.
+   `tools/list` and validates arguments and structured results. Tools receive
+   the arguments as the client sent them, not the Zod output: dispatch
+   re-serializes them for the API, which parses them itself. Every argument
+   of the advertised input schema has a `type` (`input-schema.ts`): Zod
+   writes a schema with a component id as a `$ref` and a union as a bare
+   `anyOf`, and the Claude connectors directory flags both.
 3. **Dispatch** (`dispatch.ts`) — a tool call becomes an HTTP request to a
    private loopback server running the `openAPIRouter`, forwarding the
    caller's bearer. Validation, authentication, **scope enforcement**,
@@ -36,17 +41,48 @@ OpenAPI document and dispatched through the existing API stack:
 
 Adding a REST endpoint automatically adds the MCP tool. The unit test
 snapshot in `tools.test.ts` locks the tool surface; adding an endpoint updates
-that snapshot, which is the only MCP touchpoint in review.
+that snapshot, which is the only MCP touchpoint in review. The docs list every
+tool in argos-ci/docs (`docs/agents/mcp-tools.md`), generated from the OpenAPI
+document: see "MCP tools" in the root `AGENTS.md` to update it.
+
+### Annotations
+
+`title` is the operation summary. `readOnlyHint` is true for `GET`.
+`destructiveHint` is true for `DELETE`, and
+for an operation flagged with `"x-mcp": { destructive: true }`: one that
+revokes access, cancels something, or sends something that cannot be recalled
+(reset the invite link, dismiss a review, transfer a project, send invites).
+Updates and toggles, such as a `PATCH` or resolving a thread, are not
+destructive. The Claude and ChatGPT directories check these hints against what
+each tool does.
 
 ### `x-mcp` operation extension
 
 Operations can opt out or customize their projection:
 
 ```ts
-"x-mcp": { enabled?: boolean; name?: string; description?: string }
+"x-mcp": {
+  enabled?: boolean;
+  name?: string;
+  description?: string;
+  destructive?: boolean;
+}
 ```
 
 No operation needs it by default — eligibility is computed from `security`.
+
+## Events
+
+The server implements the events extension (`io.modelcontextprotocol/events`,
+SEP-3415) in `events.ts`. `events/list` describes the event types from the
+same registry as webhooks and the OpenAPI `webhooks` section
+(`api/schema/primitives/event.ts`). `events/poll` reads the REST events feed
+(`GET /projects/{owner}/{project}/events`) through the dispatch layer, so
+access checks are the API's own, and maps each item to an `EventOccurrence`
+(`id` → `eventId`, `type` → `name`). Only the `poll` delivery mode is
+offered: `push` needs a stream held open per subscription, which the
+stateless transport does not keep, and `webhook` overlaps the webhooks teams
+configure in their settings.
 
 ## Authentication and audience
 

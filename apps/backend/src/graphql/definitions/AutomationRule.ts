@@ -1,13 +1,12 @@
 import { AutomationEventSchema } from "@argos/schemas/automation-event";
 import { assertNever } from "@argos/util/assertNever";
-import { invariant } from "@argos/util/invariant";
 import gqlTag from "graphql-tag";
 import { z } from "zod";
 
 import { testAutomation } from "@/automation";
-import { automationAction as discordAutomationAction } from "@/automation/actions/sendDiscordMessage";
-import { automationAction as msTeamsAutomationAction } from "@/automation/actions/sendMsTeamsMessage";
-import { automationAction } from "@/automation/actions/sendSlackMessage";
+import { payloadSchema as discordPayloadSchema } from "@/automation/actions/sendDiscordMessage/payload";
+import { payloadSchema as msTeamsPayloadSchema } from "@/automation/actions/sendMsTeamsMessage/payload";
+import { payloadSchema as slackPayloadSchema } from "@/automation/actions/sendSlackMessage/payload";
 import {
   AutomationActionRun,
   BuildReview,
@@ -265,9 +264,7 @@ export const resolvers: IResolvers = {
     actionPayload: async (action) => {
       switch (action.action) {
         case "sendSlackMessage": {
-          const payload = automationAction.payloadSchema.parse(
-            action.actionPayload,
-          );
+          const payload = slackPayloadSchema.parse(action.actionPayload);
           const slackChannel = await SlackChannel.query().findOne({
             slackId: payload.channelId,
           });
@@ -283,9 +280,7 @@ export const resolvers: IResolvers = {
           };
         }
         case "sendMsTeamsMessage": {
-          const payload = msTeamsAutomationAction.payloadSchema.parse(
-            action.actionPayload,
-          );
+          const payload = msTeamsPayloadSchema.parse(action.actionPayload);
           const webhook = await MsTeamsWebhook.query().findById(
             payload.webhookId,
           );
@@ -298,9 +293,7 @@ export const resolvers: IResolvers = {
           return { webhookId: webhook.id, name: webhook.name };
         }
         case "sendDiscordMessage": {
-          const payload = discordAutomationAction.payloadSchema.parse(
-            action.actionPayload,
-          );
+          const payload = discordPayloadSchema.parse(action.actionPayload);
           const webhook = await DiscordWebhook.query().findById(
             payload.webhookId,
           );
@@ -328,7 +321,7 @@ export const resolvers: IResolvers = {
         // Shared with the REST API — same admin check.
         return await getAutomationRuleForAdmin({
           id: args.id,
-          user: auth.user,
+          auth,
         });
       } catch (error) {
         throw toGraphQLError(error);
@@ -345,7 +338,7 @@ export const resolvers: IResolvers = {
         // Shared with the REST API — same admin check, same action resolution.
         return await createAutomationRule({
           projectId: args.input.projectId,
-          user: auth.user,
+          auth,
           input: parseAutomationRuleInput(args.input),
         });
       } catch (error) {
@@ -360,7 +353,7 @@ export const resolvers: IResolvers = {
       try {
         return await updateAutomationRule({
           id: args.input.id,
-          user: auth.user,
+          auth,
           input: parseAutomationRuleInput(args.input),
         });
       } catch (error) {
@@ -373,7 +366,7 @@ export const resolvers: IResolvers = {
         throw unauthenticated();
       }
       try {
-        return await deactivateAutomationRule({ id, user: auth.user });
+        return await deactivateAutomationRule({ id, auth });
       } catch (error) {
         throw toGraphQLError(error);
       }
@@ -392,7 +385,7 @@ export const resolvers: IResolvers = {
         throw notFound("Project not found.");
       }
 
-      const permissions = await project.$getPermissions(auth.user);
+      const permissions = await project.$getPermissions(auth);
 
       if (!permissions.includes("admin")) {
         throw forbidden();
@@ -418,10 +411,6 @@ export const resolvers: IResolvers = {
               "The project must have at least one build to test this automation.",
             );
           }
-          invariant(
-            lastBuild.compareScreenshotBucket,
-            "compareScreenshotBucket relation not found",
-          );
 
           await testAutomation({
             actions,
@@ -440,6 +429,9 @@ export const resolvers: IResolvers = {
             .joinRelated("build")
             .withGraphFetched("build.compareScreenshotBucket")
             .where("build.projectId", project.id)
+            // A pending review is an unsubmitted draft: the event never fires
+            // for it, and the message actions cannot render one.
+            .whereNot("build_reviews.state", "pending")
             .orderBy("build_reviews.createdAt", "desc")
             .first();
 
@@ -448,12 +440,6 @@ export const resolvers: IResolvers = {
               "The project must have at least one build review to test this automation.",
             );
           }
-
-          invariant(lastBuildReview.build, "build relation not found");
-          invariant(
-            lastBuildReview.build.compareScreenshotBucket,
-            "compareScreenshotBucket relation not found",
-          );
 
           await testAutomation({
             actions,

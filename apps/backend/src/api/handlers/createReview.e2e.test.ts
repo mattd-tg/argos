@@ -44,6 +44,9 @@ const test = base.extend<{
     const project = await factory.Project.create({
       accountId: teamAccount.id,
       name: "web",
+    });
+    await factory.createProjectToken({
+      projects: [project],
       token: "the-awesome-token",
     });
     invariant(teamAccount.teamId);
@@ -136,6 +139,8 @@ describe("createReview", () => {
       buildId: build.id,
       state: "rejected",
       user: { id: userAccount!.id, slug: userAccount!.slug },
+      dismissedAt: null,
+      dismissedBy: null,
     });
 
     const review = await BuildReview.query()
@@ -226,7 +231,7 @@ describe("createReview", () => {
       .send({ event: "APPROVE" })
       .expect(200);
 
-    expect(res.body.agent).toEqual({ id: "cursor", name: "Cursor" });
+    expect(res.body.agent).toEqual({ id: "cursor", name: "Grok Build" });
     const review = await BuildReview.query().findById(res.body.id);
     expect(review?.agent).toBe("cursor");
   });

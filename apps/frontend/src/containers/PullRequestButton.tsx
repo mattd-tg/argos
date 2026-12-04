@@ -11,74 +11,119 @@ import { PullRequestState } from "@/gql/graphql";
 import { Button, ButtonIcon, ButtonSize, LinkButton } from "@/ui/Button";
 import { Time } from "@/ui/Time";
 import { Tooltip } from "@/ui/Tooltip";
+import { TooltipCard } from "@/ui/TooltipCard";
+import { lowTextColorClassNames, type UIColor } from "@/util/colors";
 
-import { ImageAvatar } from "./ImageAvatar";
+import { AccountAvatar } from "./AccountAvatar";
 
-const _PullRequestStatusIconFragment = graphql(`
-  fragment PullRequestStatusIcon_PullRequest on PullRequest {
+const _PullRequestStatusFragment = graphql(`
+  fragment PullRequestStatus_PullRequest on PullRequest {
     draft
     merged
     state
   }
 `);
 
-const PullRequestStatusIcon = (props: {
-  pullRequest: DocumentType<typeof _PullRequestStatusIconFragment>;
-}) => {
-  const { pullRequest } = props;
-
+export function getPullRequestStatus(
+  pullRequest: DocumentType<typeof _PullRequestStatusFragment>,
+): {
+  label: string;
+  color: UIColor;
+  icon: React.ComponentType<{ className?: string }>;
+} {
   if (pullRequest.merged) {
-    return (
-      <ButtonIcon className="text-primary-low">
-        <GitMergeIcon />
-      </ButtonIcon>
-    );
+    return { label: "Merged", color: "primary", icon: GitMergeIcon };
   }
   if (pullRequest.draft) {
-    return (
-      <ButtonIcon className="text-low">
-        <GitPullRequestDraftIcon />
-      </ButtonIcon>
-    );
+    return { label: "Draft", color: "neutral", icon: GitPullRequestDraftIcon };
   }
-  switch (pullRequest.state) {
-    case PullRequestState.Closed: {
-      return (
-        <ButtonIcon className="text-danger-low">
-          <GitPullRequestClosedIcon />
-        </ButtonIcon>
-      );
-    }
-    case PullRequestState.Open:
-    default:
-      return (
-        <ButtonIcon className="text-success-low">
-          <GitPullRequestIcon />
-        </ButtonIcon>
-      );
+  if (pullRequest.state === PullRequestState.Closed) {
+    return { label: "Closed", color: "danger", icon: GitPullRequestClosedIcon };
   }
-};
+  return { label: "Open", color: "success", icon: GitPullRequestIcon };
+}
 
-const _PullRequestInfoFragment = graphql(`
-  fragment PullRequestInfo_PullRequest on PullRequest {
+function PullRequestStatusIcon(props: {
+  pullRequest: DocumentType<typeof _PullRequestStatusFragment>;
+}) {
+  const { icon: Icon, color } = getPullRequestStatus(props.pullRequest);
+  return (
+    <ButtonIcon className={lowTextColorClassNames[color]}>
+      <Icon />
+    </ButtonIcon>
+  );
+}
+
+const _PullRequestActivityFragment = graphql(`
+  fragment PullRequestActivity_PullRequest on PullRequest {
     __typename
-    title
     draft
     merged
     mergedAt
     closedAt
     state
-    number
     date
-    url
-    ...PullRequestStatusIcon_PullRequest
     ... on GithubPullRequest {
       creator {
         id
         login
         name
+        avatar {
+          ...AccountAvatarFragment
+        }
       }
     }
+  }
+`);
+
+export function PullRequestActivity(props: {
+  pullRequest: DocumentType<typeof _PullRequestActivityFragment>;
+}) {
+  const { pullRequest } = props;
+  if (pullRequest.merged && pullRequest.mergedAt) {
+    return (
+      <>
+        Merged <Time date={pullRequest.mergedAt} tooltip="title" />
+      </>
+    );
+  }
+  if (pullRequest.state === PullRequestState.Closed && pullRequest.closedAt) {
+    return (
+      <>
+        Closed <Time date={pullRequest.closedAt} tooltip="title" />
+      </>
+    );
+  }
+  if (!pullRequest.date) {
+    return null;
+  }
+  // Only GitHub tells who opened the pull request.
+  const creator =
+    pullRequest.__typename === "GithubPullRequest" ? pullRequest.creator : null;
+  return (
+    <>
+      {pullRequest.draft ? "Draft opened" : "Opened"}{" "}
+      <Time date={pullRequest.date} tooltip="title" />
+      {creator && (
+        <>
+          {" "}
+          by
+          <AccountAvatar avatar={creator.avatar} className="size-4" />
+          <span>{creator.name || creator.login}</span>
+        </>
+      )}
+    </>
+  );
+}
+
+const _PullRequestInfoFragment = graphql(`
+  fragment PullRequestInfo_PullRequest on PullRequest {
+    title
+    number
+    date
+    url
+    ...PullRequestStatus_PullRequest
+    ...PullRequestActivity_PullRequest
   }
 `);
 
@@ -89,73 +134,14 @@ function PullRequestInfo(props: {
   if (!pullRequest.title || !pullRequest.date) {
     return null;
   }
-  // Only GitHub tells who opened the pull request.
-  const creator =
-    pullRequest.__typename === "GithubPullRequest" ? pullRequest.creator : null;
   return (
-    <div className="flex gap-2">
-      <div className="mt-1 flex shrink-0">
-        <PullRequestStatusIcon pullRequest={pullRequest} />
-      </div>
-      {/* `min-w-0` lets this column shrink to the tooltip's width. Without it
-          the column keeps its max-content width, and the title runs past the
-          rounded corner and is sliced off by the popup's `overflow-hidden`. */}
-      <div className="min-w-0">
-        <div>
-          {/* The title wraps rather than truncating: this tooltip exists to
-              show the title the button had to cut short, so cutting it a
-              second time would leave it unreadable either way. */}
-          <a
-            href={pullRequest.url}
-            onClick={(event) => {
-              event.stopPropagation();
-            }}
-            className="hover:bg-hover rounded-sm px-1 wrap-break-word"
-          >
-            {pullRequest.title}{" "}
-            <span className="text-low font-normal">#{pullRequest.number}</span>
-          </a>
-        </div>
-        <div className="text-low flex items-center gap-1 px-1">
-          {(() => {
-            if (pullRequest.merged && pullRequest.mergedAt) {
-              return (
-                <>
-                  Merged <Time date={pullRequest.mergedAt} tooltip="title" />
-                </>
-              );
-            }
-            if (
-              pullRequest.state === PullRequestState.Closed &&
-              pullRequest.closedAt
-            ) {
-              return (
-                <>
-                  Closed <Time date={pullRequest.closedAt} tooltip="title" />
-                </>
-              );
-            }
-            return (
-              <>
-                {pullRequest.draft ? "Draft opened" : "Opened"}{" "}
-                <Time date={pullRequest.date} tooltip="title" />
-                {creator && (
-                  <>
-                    {" "}
-                    by
-                    <ImageAvatar
-                      src={`https://github.com/${creator.login}.png?size=32`}
-                      className="size-4 shrink-0"
-                    />
-                    <span>{creator.name || creator.login}</span>
-                  </>
-                )}
-              </>
-            );
-          })()}
-        </div>
-      </div>
-    </div>
+    <TooltipCard
+      icon={<PullRequestStatusIcon pullRequest={pullRequest} />}
+      title={pullRequest.title}
+      suffix={`#${pullRequest.number}`}
+      href={pullRequest.url}
+      details={<PullRequestActivity pullRequest={pullRequest} />}
+    />
   );
 }
 
@@ -184,7 +170,7 @@ const _PullRequestButtonFragment = graphql(`
     title
     number
     url
-    ...PullRequestStatusIcon_PullRequest
+    ...PullRequestStatus_PullRequest
     ...PullRequestInfo_PullRequest
   }
 `);
@@ -251,5 +237,27 @@ export function PullRequestButton(props: {
         </ButtonComponent>
       </PullRequestInfoTooltip>
     </div>
+  );
+}
+
+/**
+ * The pull request reduced to its state and its number, for where its title
+ * has no room: the way back to it from a phone's build header.
+ */
+export function PullRequestNumberButton(props: {
+  pullRequest: DocumentType<typeof _PullRequestButtonFragment>;
+  className?: string;
+}) {
+  const { pullRequest } = props;
+  return (
+    <LinkButton
+      variant="secondary"
+      size="small"
+      className={clsx("shrink-0 tabular-nums", props.className)}
+      href={pullRequest.url}
+      aria-label={`Pull request #${pullRequest.number}`}
+    >
+      <PullRequestStatusIcon pullRequest={pullRequest} />#{pullRequest.number}
+    </LinkButton>
   );
 }

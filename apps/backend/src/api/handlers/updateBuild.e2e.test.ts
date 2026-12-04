@@ -1,10 +1,10 @@
-import { invariant } from "@argos/util/invariant";
+import { addDays } from "@argos/util/date";
 import request from "supertest";
 import { test as base, beforeAll, describe, expect, vi } from "vitest";
 import z from "zod";
 
 import type { Build, Project, ScreenshotBucket } from "@/database/models";
-import { BuildShard, Screenshot } from "@/database/models";
+import { BuildNotification, BuildShard, Screenshot } from "@/database/models";
 import { factory, setupDatabase } from "@/database/testing";
 
 import { createTestHandlerApp } from "../test-util";
@@ -16,6 +16,8 @@ vi.mock("@/build", () => ({
 
 const app = createTestHandlerApp(updateBuild);
 
+const INCLUDED_SCREENSHOTS = 100;
+
 const test = base.extend<{
   project: Project;
   compareScreenshotBucket: ScreenshotBucket;
@@ -23,10 +25,29 @@ const test = base.extend<{
 }>({
   project: async ({}, use) => {
     await setupDatabase();
-    const account = await factory.TeamAccount.create({ slug: "awesome-team" });
+    // Already recorded, so updating a build doesn't look for them in S3.
+    await factory.File.createMany(
+      3,
+      ["a", "b", "c"].map((char) => ({
+        key: key(char),
+        type: "screenshot" as const,
+      })),
+    );
+    const plan = await factory.Plan.create({
+      name: "pro",
+      usageBased: false,
+      includedScreenshots: INCLUDED_SCREENSHOTS,
+    });
+    const account = await factory.TeamAccount.create({
+      slug: "awesome-team",
+      forcedPlanId: plan.id,
+    });
     const project = await factory.Project.create({
-      token: "the-awesome-token",
       accountId: account.id,
+    });
+    await factory.createProjectToken({
+      projects: [project],
+      token: "the-awesome-token",
     });
     await use(project);
   },
@@ -42,6 +63,7 @@ const test = base.extend<{
       name: "default",
       projectId: project.id,
       compareScreenshotBucketId: compareScreenshotBucket.id,
+      jobStatus: "pending",
     });
     await use(build);
   },
@@ -55,6 +77,10 @@ const screenshot = (name: string, keyChar: string) => ({
   name,
   contentType: "image/png",
 });
+
+/** `count` screenshots of the same file. */
+const manyScreenshots = (count: number) =>
+  Array.from({ length: count }, (_, i) => screenshot(`s${i}`, "a"));
 
 const put = (buildId: string, body: unknown) =>
   request(app)
@@ -83,7 +109,6 @@ describe("updateBuild", () => {
       const partial = await build
         .$query()
         .withGraphFetched("compareScreenshotBucket");
-      invariant(partial.compareScreenshotBucket);
       expect(partial.compareScreenshotBucket.complete).toBe(false);
       expect(await countScreenshots(compareScreenshotBucket.id)).toBe(1);
 
@@ -95,7 +120,6 @@ describe("updateBuild", () => {
       const finalized = await build
         .$query()
         .withGraphFetched("compareScreenshotBucket");
-      invariant(finalized.compareScreenshotBucket);
       expect(finalized.compareScreenshotBucket.complete).toBe(true);
       expect(finalized.compareScreenshotBucket.screenshotCount).toBe(2);
       expect(await countScreenshots(compareScreenshotBucket.id)).toBe(2);
@@ -110,7 +134,6 @@ describe("updateBuild", () => {
       const finalized = await build
         .$query()
         .withGraphFetched("compareScreenshotBucket");
-      invariant(finalized.compareScreenshotBucket);
       expect(finalized.compareScreenshotBucket.complete).toBe(true);
       expect(await countScreenshots(compareScreenshotBucket.id)).toBe(1);
     });
@@ -143,7 +166,6 @@ describe("updateBuild", () => {
     // build is known to belong to the token's project.
     const otherProject = await factory.Project.create({
       name: "other",
-      token: "another-token",
     });
     const otherBucket = await factory.ScreenshotBucket.create({
       projectId: otherProject.id,
@@ -176,6 +198,90 @@ describe("updateBuild", () => {
         .expect((res) => {
           expect(res.body.error).toBe("Build is already finalized");
         });
+    });
+  });
+
+  describe("when a build opened in an earlier period used up the plan", () => {
+    test("aborts the next one with the reason", async ({
+      project,
+      build,
+      compareScreenshotBucket,
+    }) => {
+      const { account } = await project.$fetchGraph("account");
+      const periodStart = await account
+        .$getSubscriptionManager()
+        .getCurrentPeriodStartDate();
+      const earlierBucket = await factory.ScreenshotBucket.create({
+        projectId: project.id,
+        complete: false,
+        createdAt: addDays(periodStart, -1).toISOString(),
+      });
+      const earlierBuild = await factory.Build.create({
+        name: "default",
+        projectId: project.id,
+        compareScreenshotBucketId: earlierBucket.id,
+      });
+
+      await put(earlierBuild.id, {
+        screenshots: manyScreenshots(INCLUDED_SCREENSHOTS * 2),
+      }).expect(200);
+
+      await put(build.id, { screenshots: [screenshot("a", "a")] })
+        .expect(402)
+        .expect((res) => {
+          expect(res.body.error).toBe(
+            "Build rejected: you have reached the maximum screenshot capacity included in your Pro Plan. Upgrade your plan.",
+          );
+        });
+      expect(await countScreenshots(compareScreenshotBucket.id)).toBe(0);
+      expect(await build.$query()).toMatchObject({
+        jobStatus: "aborted",
+        abortReason: "out-of-capacity",
+      });
+      const notifications = await BuildNotification.query().where(
+        "buildId",
+        build.id,
+      );
+      expect(notifications.map((notification) => notification.type)).toEqual([
+        "aborted",
+      ]);
+    });
+  });
+
+  describe("when builds that never finish hold screenshots", () => {
+    const openOtherBuild = async (projectId: string) => {
+      const bucket = await factory.ScreenshotBucket.create({
+        projectId,
+        complete: false,
+      });
+      return factory.Build.create({
+        name: "default",
+        projectId,
+        compareScreenshotBucketId: bucket.id,
+        jobStatus: "pending",
+      });
+    };
+
+    test("counts them in the plan", async ({ project, build }) => {
+      const other = await openOtherBuild(project.id);
+      // The first of two shards: the build waits for the second forever.
+      await put(other.id, {
+        parallel: true,
+        parallelTotal: 2,
+        parallelIndex: 1,
+        screenshots: manyScreenshots(INCLUDED_SCREENSHOTS * 2),
+      }).expect(200);
+
+      await put(build.id, { screenshots: [screenshot("a", "a")] }).expect(402);
+    });
+
+    test("counts a finished build once", async ({ project, build }) => {
+      const other = await openOtherBuild(project.id);
+      await put(other.id, {
+        screenshots: manyScreenshots(INCLUDED_SCREENSHOTS * 0.6),
+      }).expect(200);
+
+      await put(build.id, { screenshots: [screenshot("a", "a")] }).expect(200);
     });
   });
 
@@ -281,7 +387,6 @@ describe("updateBuild", () => {
         const partial = await build
           .$query()
           .withGraphFetched("compareScreenshotBucket");
-        invariant(partial.compareScreenshotBucket);
         expect(partial.compareScreenshotBucket.complete).toBe(false);
 
         await put(build.id, {
@@ -294,7 +399,6 @@ describe("updateBuild", () => {
         const finalized = await build
           .$query()
           .withGraphFetched("compareScreenshotBucket");
-        invariant(finalized.compareScreenshotBucket);
         expect(finalized.compareScreenshotBucket.complete).toBe(true);
         expect(finalized.batchCount).toBe(2);
         expect(await countShards(build.id)).toBe(2);
@@ -320,7 +424,6 @@ describe("updateBuild", () => {
         let current = await build
           .$query()
           .withGraphFetched("compareScreenshotBucket");
-        invariant(current.compareScreenshotBucket);
         expect(current.compareScreenshotBucket.complete).toBe(false);
         // The shard exists but isn't counted yet.
         expect(current.batchCount).toBe(0);
@@ -337,7 +440,6 @@ describe("updateBuild", () => {
         current = await build
           .$query()
           .withGraphFetched("compareScreenshotBucket");
-        invariant(current.compareScreenshotBucket);
         expect(current.compareScreenshotBucket.complete).toBe(false);
         expect(current.batchCount).toBe(1);
         expect(await countShards(build.id)).toBe(1);
@@ -353,7 +455,6 @@ describe("updateBuild", () => {
         const finalized = await build
           .$query()
           .withGraphFetched("compareScreenshotBucket");
-        invariant(finalized.compareScreenshotBucket);
         expect(finalized.compareScreenshotBucket.complete).toBe(true);
         // Two shards (3 requests), three screenshots.
         expect(finalized.batchCount).toBe(2);
@@ -397,7 +498,6 @@ describe("updateBuild", () => {
         const finalized = await build
           .$query()
           .withGraphFetched("compareScreenshotBucket");
-        invariant(finalized.compareScreenshotBucket);
         expect(finalized.compareScreenshotBucket.complete).toBe(true);
 
         // Retry of that request after the build is finalized must not 409.

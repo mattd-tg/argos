@@ -12,7 +12,6 @@ import {
 } from "lucide-react";
 import { Helmet } from "react-helmet";
 
-import { AccountAvatar } from "@/containers/AccountAvatar";
 import { AuthGuard } from "@/containers/AuthGuard";
 import { PeriodSelect, usePeriodState } from "@/containers/PeriodSelect";
 import type { DocumentType } from "@/gql";
@@ -23,7 +22,6 @@ import {
   SubscriptionCancellationReason,
   SubscriptionCancelReason,
 } from "@/gql/graphql";
-import { Alert, AlertText, AlertTitle } from "@/ui/Alert";
 import { LinkButton } from "@/ui/Button";
 import { Heading } from "@/ui/Heading";
 import {
@@ -34,7 +32,6 @@ import {
   PageHeaderContent,
   PageHeaderHeadline,
 } from "@/ui/Layout";
-import { Link } from "@/ui/Link";
 import { PageLoader } from "@/ui/PageLoader";
 import { SortHeader, type SortDirection } from "@/ui/SortHeader";
 import { StatTile, StatTileGroup } from "@/ui/StatTile";
@@ -45,10 +42,10 @@ import { toast } from "@/ui/Toaster";
 import { Tooltip } from "@/ui/Tooltip";
 import { getErrorMessage } from "@/util/error";
 
-import { getAccountURL } from "../Account/AccountParams";
 import { getCancellationEmail } from "./Cancellations.email";
 import { PRO_MONTHLY_PRICE, PRO_PLAN_NAME } from "./pricing";
-import { StripeCustomerLink } from "./stripe";
+import { StaffAccessRestricted } from "./StaffAccessRestricted";
+import { StaffTeamCell } from "./StaffTeamCell";
 import { getMailtoUrl } from "./Trials.email";
 
 const CancellationsQuery = graphql(`
@@ -64,6 +61,7 @@ const CancellationsQuery = graphql(`
       staffContactedAt
       monthlyRevenue
       lifetimeRevenue
+      unpaidBill
       plan {
         id
         name
@@ -388,33 +386,59 @@ function ReasonCell(props: { cancellation: Cancellation }) {
   );
 }
 
-/** What the team paid a month, with what it paid in all under it. */
+/**
+ * What the team paid a month, with under it the bill it left unpaid, or else
+ * what it paid in all.
+ */
 function RevenueCell(props: { cancellation: Cancellation }) {
-  const { monthlyRevenue, lifetimeRevenue } = props.cancellation;
-
-  if (monthlyRevenue === null) {
-    return (
-      <div>
-        <span className="text-low">—</span>
-        {checkWasTrial(props.cancellation) ? (
-          <div className="text-low text-xs">trial</div>
-        ) : null}
-      </div>
-    );
-  }
+  const { monthlyRevenue } = props.cancellation;
 
   return (
     <div>
-      <Tooltip content="Its last paid cycle bill, tax excluded. A yearly bill counts a twelfth, and dollars are converted at the revenue page's fixed rate.">
-        <span className="font-medium">
-          {EUR_PRICE_FORMAT.format(monthlyRevenue)}
-        </span>
-      </Tooltip>
-      {lifetimeRevenue !== null ? (
-        <div className="text-low text-xs">
-          {EUR_PRICE_FORMAT.format(lifetimeRevenue)} in all
+      {monthlyRevenue === null ? (
+        <span className="text-low">-</span>
+      ) : (
+        <Tooltip content="Its last paid cycle bill, tax excluded. A yearly bill counts a twelfth, and dollars are converted at the revenue page's fixed rate.">
+          <span className="font-medium">
+            {EUR_PRICE_FORMAT.format(monthlyRevenue)}
+          </span>
+        </Tooltip>
+      )}
+      <RevenueCellDetail cancellation={props.cancellation} />
+    </div>
+  );
+}
+
+function RevenueCellDetail(props: { cancellation: Cancellation }) {
+  const { lifetimeRevenue, unpaidBill } = props.cancellation;
+
+  if (unpaidBill !== null) {
+    return (
+      <Tooltip
+        content={`Its last cycle bill, never paid. Tax excluded.${
+          lifetimeRevenue === null
+            ? ""
+            : ` ${EUR_PRICE_FORMAT.format(lifetimeRevenue)} paid in all.`
+        }`}
+      >
+        <div className="text-danger-low text-xs">
+          {EUR_PRICE_FORMAT.format(unpaidBill)} unpaid
         </div>
-      ) : null}
+      </Tooltip>
+    );
+  }
+
+  if (checkWasTrial(props.cancellation)) {
+    return <div className="text-low text-xs">trial</div>;
+  }
+
+  if (lifetimeRevenue === null) {
+    return null;
+  }
+
+  return (
+    <div className="text-low text-xs">
+      {EUR_PRICE_FORMAT.format(lifetimeRevenue)} in all
     </div>
   );
 }
@@ -459,6 +483,8 @@ function ContactCell(props: { cancellation: Cancellation }) {
     <div className="flex items-center justify-center gap-1">
       <LinkButton
         href={mailtoUrl || undefined}
+        // Without an owner email no draft opens, so nothing is recorded.
+        disabled={!mailtoUrl}
         variant="secondary"
         size="small"
         iconOnly
@@ -498,19 +524,9 @@ function CancellationRow(props: { cancellation: Cancellation; index: number }) {
   return (
     <tr className={clsx("border-b", index % 2 === 0 ? "bg-app" : "bg-subtle")}>
       <td className="p-2 text-sm">
-        <div className="flex min-w-0 items-center gap-3">
-          <AccountAvatar avatar={team.avatar} className="size-8 shrink-0" />
-          <div className="min-w-0 flex-1">
-            <Link
-              href={getAccountURL({ accountSlug: team.slug })}
-              className="block truncate font-medium"
-            >
-              {team.name || team.slug}
-            </Link>
-            <PlanLine plan={cancellation.plan} />
-          </div>
-          <StripeCustomerLink stripeCustomerId={team.stripeCustomerId} />
-        </div>
+        <StaffTeamCell team={team}>
+          <PlanLine plan={cancellation.plan} />
+        </StaffTeamCell>
       </td>
       <td className="truncate p-2 text-sm">
         <Time date={team.createdAt} />
@@ -519,7 +535,7 @@ function CancellationRow(props: { cancellation: Cancellation; index: number }) {
         {cancellation.canceledAt ? (
           <Time date={cancellation.canceledAt} />
         ) : (
-          <span className="text-low">—</span>
+          <span className="text-low">-</span>
         )}
       </td>
       <td className="p-2 text-sm">
@@ -558,11 +574,11 @@ const COLUMNS: {
   align: keyof typeof ALIGN_CLASS_NAMES;
   width: string;
 }[] = [
-  { key: "team", label: "Team", align: "left", width: "w-[19%]" },
+  { key: "team", label: "Team", align: "left", width: "w-[22%]" },
   { key: "createdAt", label: "Created", align: "left", width: "w-[9%]" },
   { key: "canceledAt", label: "Canceled", align: "left", width: "w-[9%]" },
-  { key: "status", label: "Status", align: "left", width: "w-[10%]" },
-  { key: "reason", label: "Reason", align: "left", width: "w-[24%]" },
+  { key: "status", label: "Status", align: "left", width: "w-[9%]" },
+  { key: "reason", label: "Reason", align: "left", width: "w-[23%]" },
   {
     key: "lastActivity",
     label: "Last activity",
@@ -573,7 +589,7 @@ const COLUMNS: {
     key: "monthlyRevenue",
     label: "Monthly",
     align: "right",
-    width: "w-[10%]",
+    width: "w-[9%]",
   },
   { key: "contacted", label: "Contacted", align: "center", width: "w-[10%]" },
 ];
@@ -756,15 +772,7 @@ function StaffCancellationsList() {
       error.errors.some((error) => error.extensions?.code === "FORBIDDEN");
 
     if (isForbidden) {
-      return (
-        <Alert>
-          <AlertTitle>Access restricted</AlertTitle>
-          <AlertText>This page is only available to staff users.</AlertText>
-          <AlertText>
-            <Link href="/teams">Go to your teams</Link>
-          </AlertText>
-        </Alert>
-      );
+      return <StaffAccessRestricted />;
     }
 
     throw error;

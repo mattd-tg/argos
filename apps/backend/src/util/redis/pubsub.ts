@@ -5,8 +5,8 @@ import parentLogger from "@/logger";
 const logger = parentLogger.child({ module: "redis-pubsub" });
 
 /**
- * Create a Redis-backed publish/subscribe client used to power GraphQL
- * subscriptions.
+ * Create a Redis-backed publish/subscribe client, used by GraphQL subscriptions
+ * and by workers waiting on a model job (`findSettled`).
  *
  * Publishing reuses the shared Redis connection. Subscribing needs a dedicated
  * connection (a connection in subscriber mode cannot run regular commands), so
@@ -60,8 +60,21 @@ export function createRedisPubSubClient(options: {
      * iterator is closed. Closing it — which `for await` does on break/return,
      * and GraphQL does when a subscription ends — removes the listener and
      * leaves the shared connection open for the other subscribers.
+     *
+     * `return()` closes it at once, even while a `next()` waits for a message.
+     * An async generator wrapped around it loses that: it only handles
+     * `return()` once the next message arrives, so on a quiet channel the
+     * listener outlives the subscription. Return the iterator from a GraphQL
+     * `subscribe` as is and map each event in the field's `resolve`.
+     *
+     * `initial`, when given, is yielded first, as soon as Redis has registered
+     * the subscriber. A caller that re-reads state on every value then also
+     * sees a change published before its subscription took effect.
      */
-    subscribe(channel: string): AsyncIterableIterator<unknown> {
+    subscribe(
+      channel: string,
+      options: { initial?: unknown } = {},
+    ): Required<AsyncIterableIterator<unknown>> {
       // Yields the raw parsed payloads; the caller is responsible for
       // validating their shape (these values come off the wire).
       //
@@ -74,14 +87,7 @@ export function createRedisPubSubClient(options: {
       let closed = false;
       let subscriber: RedisClientType | null = null;
 
-      const listener = (message: string) => {
-        let value: unknown;
-        try {
-          value = JSON.parse(message);
-        } catch (error) {
-          logger.error({ error, channel }, "Failed to parse pub/sub message");
-          return;
-        }
+      const deliver = (value: unknown) => {
         const pull = pullQueue.shift();
         if (pull) {
           pull({ value, done: false });
@@ -90,9 +96,23 @@ export function createRedisPubSubClient(options: {
         }
       };
 
+      const listener = (message: string) => {
+        let value: unknown;
+        try {
+          value = JSON.parse(message);
+        } catch (error) {
+          logger.error({ error, channel }, "Failed to parse pub/sub message");
+          return;
+        }
+        deliver(value);
+      };
+
       const ready = getSubscriber().then(async (sub) => {
         subscriber = sub;
         await sub.subscribe(channel, listener);
+        if (options.initial !== undefined && !closed) {
+          deliver(options.initial);
+        }
       });
 
       async function close(): Promise<void> {
@@ -115,7 +135,7 @@ export function createRedisPubSubClient(options: {
         }
       }
 
-      const iterator: AsyncIterableIterator<unknown> = {
+      const iterator: Required<AsyncIterableIterator<unknown>> = {
         async next(): Promise<IteratorResult<unknown>> {
           if (closed) {
             return { done: true, value: undefined };
@@ -123,6 +143,10 @@ export function createRedisPubSubClient(options: {
           // Wait for the subscription to be established so a connection
           // failure surfaces here instead of hanging forever.
           await ready;
+          // Closed while subscribing: nothing would ever resolve a pull.
+          if (closed) {
+            return { done: true, value: undefined };
+          }
           if (pushQueue.length > 0) {
             return { value: pushQueue.shift(), done: false };
           }

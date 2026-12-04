@@ -1,25 +1,36 @@
-import type { IncomingMessage, Server } from "node:http";
-import { invariant } from "@argos/util/invariant";
-import { GraphQLError } from "graphql";
-import { CloseCode, type SubscribePayload } from "graphql-ws";
+import type { Server } from "node:http";
+import {
+  createSourceEventStream,
+  execute,
+  parse,
+  specifiedRules,
+  validate,
+  type ExecutionArgs,
+  type ExecutionResult,
+} from "graphql";
 import { useServer } from "graphql-ws/use/ws";
 import { WebSocketServer } from "ws";
-import type { WebSocket } from "ws";
 
-import type { AuthSessionPayload } from "@/auth/payload";
 import config from "@/config";
 import parentLogger from "@/logger";
-import { HTTPError } from "@/util/error";
-import { toGatewayError, verifyGatewaySession } from "@/web/twingate-gateway";
+import { createGatewayWebSocketHooks } from "@/web/twingate-gateway-ws";
 
-import { createWebSocketContext, getWebSocketContext } from "./context";
+import { getWebSocketContext } from "./context";
+import { createLoaders } from "./loaders";
+import {
+  operationParseOptions,
+  OperationLimitsRule,
+  SubscriptionsOnlyRule,
+} from "./operation-limits";
 import { schema } from "./schema";
 
 const logger = parentLogger.child({ module: "graphql-ws" });
 
-interface GatewayWebSocketSession {
-  expiresAt: number;
-}
+const validationRules = [
+  ...specifiedRules,
+  OperationLimitsRule,
+  SubscriptionsOnlyRule,
+];
 
 /**
  * Only accept WebSocket upgrades coming from our own app. The session cookie is
@@ -50,146 +61,77 @@ function isAllowedOrigin(origin: string | undefined): boolean {
     .some((domain) => hostname === domain || hostname.endsWith(`.${domain}`));
 }
 
-function isAppHostname(request: IncomingMessage): boolean {
-  const host = request.headers.host;
-  if (!host) {
-    return false;
+/**
+ * graphql's `subscribe`, except that each event executes with loaders of its
+ * own. graphql 16 executes every event with the subscription's context, so its
+ * loaders would serve the first event's reads for as long as the subscription
+ * lives. graphql 17 does the same with `perEventContextResolver`, but Apollo
+ * Server does not support graphql 17 yet.
+ *
+ * The events are mapped by a plain iterator that forwards `return()` to the
+ * source stream. An async generator would only handle `return()` once the next
+ * event arrives, keeping the Redis listener of an ended subscription.
+ */
+async function subscribe(
+  args: ExecutionArgs,
+): Promise<AsyncIterableIterator<ExecutionResult> | ExecutionResult> {
+  const stream = await createSourceEventStream(args);
+  if (!(Symbol.asyncIterator in stream)) {
+    return stream;
   }
-  try {
-    return (
-      new URL("https://" + host).hostname ===
-      new URL(config.get("server.url")).hostname
-    );
-  } catch {
-    return false;
-  }
-}
-
-function scheduleGatewayExpiry(
-  socket: WebSocket,
-  request: IncomingMessage,
-  sessions: WeakMap<IncomingMessage, GatewayWebSocketSession>,
-  expiresAt: number,
-): void {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const closeWhenExpired = () => {
-    const remainingMs = expiresAt - Date.now();
-    if (remainingMs <= 0) {
-      socket.close(4403, "Twingate token expired");
-      return;
-    }
-    timer = setTimeout(closeWhenExpired, Math.min(remainingMs, 2_147_483_647));
+  const source = stream[Symbol.asyncIterator]();
+  const events: AsyncIterableIterator<ExecutionResult> = {
+    async next() {
+      const event = await source.next();
+      if (event.done) {
+        return { done: true, value: undefined };
+      }
+      return {
+        done: false,
+        value: await execute({
+          ...args,
+          rootValue: event.value,
+          contextValue: Object.assign({}, args.contextValue, {
+            loaders: createLoaders(),
+          }),
+        }),
+      };
+    },
+    async return() {
+      await source.return?.();
+      return { done: true, value: undefined };
+    },
+    [Symbol.asyncIterator]() {
+      return events;
+    },
   };
-
-  closeWhenExpired();
-  socket.once("close", () => {
-    clearTimeout(timer);
-    sessions.delete(request);
-  });
+  return events;
 }
 
 /**
  * Attach a graphql-ws WebSocket server to the HTTP server so GraphQL
- * subscriptions are served over /graphql — the same path as queries and
+ * subscriptions are served over `/graphql` — the same path as queries and
  * mutations, since WebSocket upgrades and plain HTTP requests do not collide.
  */
 export function createGraphQLWebSocketServer(httpServer: Server): void {
-  const gatewaySessions = new WeakMap<
-    IncomingMessage,
-    GatewayWebSocketSession
-  >();
+  const gateway = createGatewayWebSocketHooks({ isAllowedOrigin });
   const wsServer = new WebSocketServer({
     server: httpServer,
     path: "/graphql",
-    verifyClient: (info, done) => {
-      if (!config.get("twingate.gateway.enabled")) {
-        done(true);
-        return;
-      }
-
-      void (async () => {
-        try {
-          if (
-            !isAppHostname(info.req) ||
-            !isAllowedOrigin(info.req.headers.origin)
-          ) {
-            done(false, 401, undefined, {
-              "Cache-Control": "no-store",
-              "WWW-Authenticate": "Bearer",
-            });
-            return;
-          }
-          const { expiresAt } = await verifyGatewaySession(info.req);
-          gatewaySessions.set(info.req, { expiresAt });
-          done(true);
-        } catch (error) {
-          const { statusCode } = toGatewayError(error);
-          done(false, statusCode, undefined, {
-            "Cache-Control": "no-store",
-            ...(statusCode === 401 ? { "WWW-Authenticate": "Bearer" } : {}),
-          });
-        }
-      })();
-    },
+    ...gateway?.serverOptions,
   });
-
-  wsServer.on("connection", (socket, request) => {
-    if (!config.get("twingate.gateway.enabled")) {
-      return;
-    }
-    const session = gatewaySessions.get(request);
-    invariant(
-      session,
-      "verifyClient stores a Gateway session before accepting the upgrade",
-    );
-    scheduleGatewayExpiry(socket, request, gatewaySessions, session.expiresAt);
-  });
-
-  // graphql-ws hands the same payload object to onSubscribe and context, so it
-  // carries the session onSubscribe verified to that operation's context.
-  const gatewayOperationAuth = new WeakMap<
-    SubscribePayload,
-    AuthSessionPayload
-  >();
+  gateway?.watch(wsServer);
 
   useServer(
     {
       schema,
-      // Revalidating here rather than in `context` lets a rejected session
-      // close the socket with an auth code: graphql-ws logs anything thrown
-      // while handling a message as a server bug and closes with 4500.
-      onSubscribe: async (ctx, _id, payload) => {
-        if (!config.get("twingate.gateway.enabled")) {
-          return undefined;
-        }
-        try {
-          const { auth } = await verifyGatewaySession(ctx.extra.request);
-          gatewayOperationAuth.set(payload, auth);
-          return undefined;
-        } catch (error) {
-          if (
-            !(error instanceof HTTPError) ||
-            (error.statusCode !== 401 && error.statusCode !== 403)
-          ) {
-            throw error;
-          }
-          ctx.extra.socket.close(
-            error.statusCode === 401
-              ? CloseCode.Unauthorized
-              : CloseCode.Forbidden,
-            error.message,
-          );
-          return [new GraphQLError(error.message)];
-        }
-      },
-      context: (ctx, _id, payload) => {
-        if (!config.get("twingate.gateway.enabled")) {
-          return getWebSocketContext(ctx.extra.request);
-        }
-        const auth = gatewayOperationAuth.get(payload);
-        invariant(auth, "onSubscribe verifies the Gateway session first");
-        return createWebSocketContext(auth);
-      },
+      parse: (source) => parse(source, operationParseOptions),
+      validate: (operationSchema, document) =>
+        validate(operationSchema, document, validationRules),
+      onSubscribe: gateway?.onSubscribe,
+      context:
+        gateway?.context ?? ((ctx) => getWebSocketContext(ctx.extra.request)),
+      subscribe,
       onConnect: (ctx) => {
         const { origin } = ctx.extra.request.headers;
         if (!isAllowedOrigin(origin)) {

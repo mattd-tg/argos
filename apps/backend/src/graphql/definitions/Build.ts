@@ -7,8 +7,10 @@ import {
   getBuildBaselineEligibility,
   type BuildBaselineIneligibilityReason,
 } from "@/build/baselineEligibility";
+import { getBuildCommitSha } from "@/build/commit";
 import { getBuildImpactAnalysis } from "@/build/impact-analysis";
 import { getNewerBuild } from "@/build/lineage";
+import { getBuildPullRequestStack } from "@/build/pull-request-stack";
 import { getSiblingBuilds } from "@/build/siblings";
 import { Build, BuildNotificationSubscription } from "@/database/models";
 import { sortScreenshotDiffsForBuild } from "@/database/services/screenshot-diffs";
@@ -16,6 +18,7 @@ import { getProjectMemberIds } from "@/project/members";
 
 import {
   IBaseBranchResolution,
+  IBuildAbortReason,
   IBuildBaselineIneligibilityReason,
   IBuildStatus,
   type IResolvers,
@@ -76,6 +79,15 @@ export const typeDefs = gql`
     monitoring
   }
 
+  enum BuildAbortReason {
+    "The team has no plan"
+    noPlan
+    "The plan has no screenshots left"
+    outOfCapacity
+    "The team reached its spend limit"
+    spendLimit
+  }
+
   enum BaseBranchResolution {
     "Base branch specified by the user through the API / SDK"
     user
@@ -109,6 +121,8 @@ export const typeDefs = gql`
     prNumber: Int
     "Pull request"
     pullRequest: PullRequest
+    "The stack the pull request belongs to, when it builds on another pull request or another one builds on it"
+    pullRequestStack: PullRequestStack
     "Build stats"
     stats: BuildStats
     "Screenshots the build is billed for: every screenshot it uploaded, Storybook ones included. Zero until the build is finalized."
@@ -121,6 +135,8 @@ export const typeDefs = gql`
     prHeadCommit: String
     "Commit"
     commit: String!
+    "What Argos recorded about the build commit (its title and author), if anything"
+    commitDetails: Commit
     "Branch"
     branch: String
     "Parallel infos"
@@ -133,6 +149,8 @@ export const typeDefs = gql`
     baseBranch: String
     "Base branch resolved from"
     baseBranchResolvedFrom: BaseBranchResolution
+    "Why the build was aborted, when it was"
+    abortReason: BuildAbortReason
     "Submitted build reviews"
     reviews: [BuildReview!]!
     "Whether the current user has already submitted a review on this build"
@@ -283,6 +301,16 @@ async function getProject(ctx: Context, build: Build) {
   return project;
 }
 
+async function getPullRequest(ctx: Context, build: Build) {
+  if (build.githubPullRequestId) {
+    return ctx.loaders.GithubPullRequest.load(build.githubPullRequestId);
+  }
+  if (build.originPullRequestId) {
+    return ctx.loaders.OriginPullRequest.load(build.originPullRequestId);
+  }
+  return null;
+}
+
 const baselineIneligibilityReasonMap: Record<
   BuildBaselineIneligibilityReason,
   IBuildBaselineIneligibilityReason
@@ -353,13 +381,7 @@ export const resolvers: IResolvers = {
       }
     },
     deployment: async (build, _args, ctx) => {
-      const [compareBucket, project] = await Promise.all([
-        getCompareScreenshotBucket(ctx, build),
-        getProject(ctx, build),
-      ]);
-      if (!project.deploymentEnabled) {
-        return null;
-      }
+      const compareBucket = await getCompareScreenshotBucket(ctx, build);
       const commitShas: string[] = [compareBucket.commit];
       if (build.prHeadCommit) {
         commitShas.push(build.prHeadCommit);
@@ -370,24 +392,32 @@ export const resolvers: IResolvers = {
       });
     },
     commit: async (build, _args, ctx) => {
-      if (build.prHeadCommit) {
-        return build.prHeadCommit;
-      }
       const compareBucket = await getCompareScreenshotBucket(ctx, build);
-      return compareBucket.commit;
+      return getBuildCommitSha(build, compareBucket);
+    },
+    commitDetails: async (build, _args, ctx) => {
+      const compareBucket = await getCompareScreenshotBucket(ctx, build);
+      return ctx.loaders.CommitByProjectAndSha.load({
+        projectId: build.projectId,
+        sha: getBuildCommitSha(build, compareBucket),
+      });
     },
     branch: async (build, _args, ctx) => {
       const compareBucket = await getCompareScreenshotBucket(ctx, build);
       return compareBucket.branch || null;
     },
     pullRequest: async (build, _args, ctx) => {
-      if (build.githubPullRequestId) {
-        return ctx.loaders.GithubPullRequest.load(build.githubPullRequestId);
+      return getPullRequest(ctx, build);
+    },
+    pullRequestStack: async (build, _args, ctx) => {
+      if (build.mergeQueue) {
+        return null;
       }
-      if (build.originPullRequestId) {
-        return ctx.loaders.OriginPullRequest.load(build.originPullRequestId);
+      const pullRequest = await getPullRequest(ctx, build);
+      if (!pullRequest) {
+        return null;
       }
-      return null;
+      return getBuildPullRequestStack({ build, pullRequest });
     },
     parallel: (build) => {
       if (build.batchCount !== null && build.externalId !== null) {
@@ -424,6 +454,20 @@ export const resolvers: IResolvers = {
           return null;
         default:
           assertNever(build.baseBranchResolvedFrom);
+      }
+    },
+    abortReason: (build) => {
+      switch (build.abortReason) {
+        case "no-plan":
+          return IBuildAbortReason.NoPlan;
+        case "out-of-capacity":
+          return IBuildAbortReason.OutOfCapacity;
+        case "spend-limit":
+          return IBuildAbortReason.SpendLimit;
+        case null:
+          return null;
+        default:
+          assertNever(build.abortReason);
       }
     },
     reviews: async (build, _args, ctx) => {
@@ -488,7 +532,7 @@ export const resolvers: IResolvers = {
       return getSiblingBuilds({
         build,
         compareBucket,
-        user: ctx.auth?.user ?? null,
+        auth: ctx.auth,
       });
     },
     newerBuild: async (build, _args, ctx) => {
@@ -563,11 +607,7 @@ export const resolvers: IResolvers = {
           await Promise.all([
             ctx.loaders.ScreenshotBucket.load(build.compareScreenshotBucketId),
             ctx.loaders.BuildAggregatedStatus.load(build),
-            build.githubPullRequestId
-              ? ctx.loaders.GithubPullRequest.load(build.githubPullRequestId)
-              : build.originPullRequestId
-                ? ctx.loaders.OriginPullRequest.load(build.originPullRequestId)
-                : null,
+            getPullRequest(ctx, build),
           ]);
         return getBuildBaselineEligibility({
           build,

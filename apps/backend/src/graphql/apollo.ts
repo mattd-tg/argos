@@ -1,11 +1,17 @@
-import { ApolloServer, ApolloServerPlugin } from "@apollo/server";
+import {
+  ApolloServer,
+  ApolloServerPlugin,
+  type BaseContext,
+} from "@apollo/server";
 import { expressMiddleware } from "@as-integrations/express5";
 import * as Sentry from "@sentry/node";
 import { RequestHandler } from "express";
 
+import logger from "@/logger";
 import { HTTPError } from "@/util/error";
 
 import { getContext, type Context } from "./context";
+import { operationParseOptions, OperationLimitsRule } from "./operation-limits";
 import { schema } from "./schema";
 
 const apolloSentryPlugin: ApolloServerPlugin<Context> = {
@@ -18,11 +24,6 @@ const apolloSentryPlugin: ApolloServerPlugin<Context> = {
             error.originalError.code
           ) {
             error.extensions["argosErrorCode"] = error.originalError.code;
-
-            // Ignore SAML SSO required errors
-            if (error.originalError.code === "SAML_SSO_REQUIRED") {
-              continue;
-            }
           }
 
           const code = error.extensions?.["code"];
@@ -47,32 +48,26 @@ const apolloSentryPlugin: ApolloServerPlugin<Context> = {
                   : {}),
               });
             }
-            // Annotate the scope with the query and variables
+
+            // Logged inside the scope, so Sentry Logs name the user who sent
+            // the query.
+            if (!error.path || error.name !== "GraphQLError") {
+              logger.info(
+                { operationName: ctx.operationName },
+                `GraphQLWrongQuery: ${error.message}`,
+              );
+              return;
+            }
+
+            scope.setTag("graphql", "exec_error");
             scope.setExtras({
               operationName: ctx.operationName,
               variables: ctx.request.variables,
+              source: error.source && error.source.body,
+              positions: error.positions,
+              path: error.path,
             });
-
-            if (error.path && error.name === "GraphQLError") {
-              Sentry.withScope((scope) => {
-                scope.setTag("graphql", "exec_error");
-                scope.setExtras({
-                  source: error.source && error.source.body,
-                  positions: error.positions,
-                  path: error.path,
-                });
-                Sentry.captureException(error);
-              });
-            } else {
-              Sentry.withScope((scope) => {
-                scope.setTag("graphql", "wrong_query");
-                scope.setExtras({
-                  source: error.source && error.source.body,
-                  positions: error.positions,
-                });
-                Sentry.captureMessage(`GraphQLWrongQuery: ${error.message}`);
-              });
-            }
+            Sentry.captureException(error);
           });
         }
       },
@@ -84,7 +79,26 @@ export const apolloServer = new ApolloServer<Context>({
   schema,
   plugins: [apolloSentryPlugin],
   hideSchemaDetailsFromClientErrors: true,
+  parseOptions: operationParseOptions,
+  validationRules: [OperationLimitsRule],
 });
+
+const startedServers = new WeakMap<object, Promise<void>>();
+
+/**
+ * Start a server on the first call only. Apollo throws on a second `start()`,
+ * and tests mount the server in many apps within one process.
+ */
+export function startApolloServer<C extends BaseContext>(
+  server: ApolloServer<C>,
+): Promise<void> {
+  let started = startedServers.get(server);
+  if (!started) {
+    started = server.start();
+    startedServers.set(server, started);
+  }
+  return started;
+}
 
 export const createApolloMiddleware = (): RequestHandler =>
   expressMiddleware(apolloServer, {

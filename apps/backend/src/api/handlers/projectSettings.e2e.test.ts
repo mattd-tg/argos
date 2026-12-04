@@ -191,6 +191,50 @@ describe("updateProject", () => {
     });
   });
 
+  test("writes the diff settings", async ({ project, token }) => {
+    const custom = {
+      detectors: [{ colorThreshold: 0.1, minDiffArea: "3px" }],
+      antialiasing: "subpixel",
+    };
+    const patch = (diffConfig: unknown) =>
+      request(app)
+        .patch("/projects/acme/web")
+        .set("Authorization", `Bearer ${token}`)
+        .send({ diffConfig })
+        .expect(200);
+
+    expect((await patch(custom)).body.diffConfig).toEqual(custom);
+    expect((await Project.query().findById(project.id))?.diffConfig).toEqual(
+      custom,
+    );
+
+    expect((await patch("strict")).body.diffConfig).toBe("strict");
+    expect((await Project.query().findById(project.id))?.diffConfig).toBe(
+      "strict",
+    );
+
+    // `null` restores the default, which is stored as nothing.
+    expect((await patch(null)).body.diffConfig).toBe("standard");
+    expect((await Project.query().findById(project.id))?.diffConfig).toBeNull();
+  });
+
+  test("400s on diff settings, saying what to write", async ({ token }) => {
+    const res = await request(app)
+      .patch("/projects/acme/web")
+      .set("Authorization", `Bearer ${token}`)
+      .send({
+        diffConfig: { detectors: [{ colorThreshold: 0.1, minDiffArea: "20" }] },
+      })
+      .expect(400);
+    expect(res.body.details).toEqual([
+      {
+        message: expect.stringContaining(
+          'Use a pixel count like "20px", a share of the image like "0.5%"',
+        ),
+      },
+    ]);
+  });
+
   test("400s on an unknown enum value", async ({ token }) => {
     await request(app)
       .patch("/projects/acme/web")
@@ -449,4 +493,40 @@ describe("transferProject", () => {
       .send({ targetAccountSlug: "acme" })
       .expect(400);
   });
+
+  test.for(["member", "billing", "contributor"] as const)(
+    "403s when the user's team role is %s, not owner",
+    async (userLevel, { account, project }) => {
+      const teammate = await factory.User.create();
+      const teammateAccount = await factory.UserAccount.create({
+        userId: teammate.id,
+        slug: "teammate",
+      });
+      invariant(account.teamId);
+      await factory.TeamUser.create({
+        teamId: account.teamId,
+        userId: teammate.id,
+        userLevel,
+      });
+      await factory.ProjectUser.create({
+        projectId: project.id,
+        userId: teammate.id,
+        userLevel: "admin",
+      });
+      const token = await createScopedPatToken({
+        user: teammate,
+        accounts: [account, teammateAccount],
+        token: `arp_${"6".repeat(36)}`,
+      });
+
+      await request(app)
+        .post("/projects/acme/web/transfer")
+        .set("Authorization", `Bearer ${token}`)
+        .send({ targetAccountSlug: "teammate" })
+        .expect(403);
+
+      const reloaded = await Project.query().findById(project.id);
+      expect(reloaded?.accountId).toBe(account.id);
+    },
+  );
 });

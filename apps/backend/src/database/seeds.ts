@@ -1,3 +1,4 @@
+import { PROJECT_TOKEN_PERMISSION_LIST } from "@argos/schemas/project-token";
 import type { ScreenshotMetadata } from "@argos/schemas/screenshot-metadata";
 import { invariant } from "@argos/util/invariant";
 
@@ -27,10 +28,11 @@ import { OAuthClient } from "./models/OAuthClient";
 import { Plan } from "./models/Plan";
 import { Project } from "./models/Project";
 import { ProjectDomain } from "./models/ProjectDomain";
+import { ProjectToken } from "./models/ProjectToken";
 import { Screenshot } from "./models/Screenshot";
 import { ScreenshotBucket } from "./models/ScreenshotBucket";
 import { ScreenshotDiff } from "./models/ScreenshotDiff";
-import { StripeInvoice } from "./models/StripeInvoice";
+import { StripeInvoice, type StripeInvoiceLine } from "./models/StripeInvoice";
 import { StripeInvoiceSync } from "./models/StripeInvoiceSync";
 import { Subscription } from "./models/Subscription";
 import { Team } from "./models/Team";
@@ -39,6 +41,7 @@ import { Test } from "./models/Test";
 import { User } from "./models/User";
 import { UserPasskey } from "./models/UserPasskey";
 import { ignoreChange } from "./services/ignored-change";
+import { insertProjectToken } from "./services/project-token";
 
 function duplicate<T>(obj: T, count: number): T[] {
   return Array.from({ length: count }, () => obj);
@@ -145,16 +148,22 @@ export async function createProject(input: {
   private?: boolean;
   defaultBaseBranch?: string;
 }): Promise<Project> {
-  return Project.query().insertAndFetch({
+  const project = await Project.query().insertAndFetch({
     name: input.name,
-    token:
-      input.token ?? `${input.name}-${Math.random().toString(36).slice(2)}`,
     accountId: input.accountId,
     private: input.private ?? false,
     ...(input.defaultBaseBranch !== undefined && {
       defaultBaseBranch: input.defaultBaseBranch,
     }),
   });
+  await insertProjectToken({
+    accountId: project.accountId,
+    name: "Default token",
+    token: input.token ?? ProjectToken.generateToken(),
+    permissions: PROJECT_TOKEN_PERMISSION_LIST,
+    projectIds: [project.id],
+  });
+  return project;
 }
 
 /**
@@ -1250,6 +1259,130 @@ export async function createFallbackBaselineScenario(input: {
 }
 
 /**
+ * A page that grew by 304 px: the baseline is the 720 px tall placeholder, the
+ * changes the 1024 px one. Their centre text changed, and their footer moved
+ * down with the gray block above it, which is what iris reports as a layout
+ * shift. The shift below is what iris returns for these two images.
+ */
+export async function createLayoutShiftScenario(input: {
+  projectId: string;
+}): Promise<{ build: Build; screenshotDiff: ScreenshotDiff }> {
+  const { projectId } = input;
+  const seededAt = getSeedInstant();
+
+  const bucketProps = {
+    name: "default",
+    branch: "main",
+    projectId,
+    complete: true,
+    valid: true,
+    screenshotCount: 1,
+    storybookScreenshotCount: 0,
+    createdAt: seededAt,
+    updatedAt: seededAt,
+  };
+  const [baseBucket, compareBucket] =
+    await ScreenshotBucket.query().insertAndFetch([
+      { ...bucketProps, commit: "3b5d7f9a1c3e5a7b9d1f3a5c7e9b1d3f5a7c9e1b" },
+      { ...bucketProps, commit: "9e7c5a3f1d9b7e5c3a1f9d7b5e3c1a9f7d5b3e1c" },
+    ]);
+  invariant(baseBucket && compareBucket);
+
+  const [baseFile, compareFile, diffFile] = await Promise.all([
+    ensureFile({
+      type: "screenshot",
+      width: 375,
+      height: 720,
+      key: "dummy-375x720.png",
+      contentType: "image/png",
+    }),
+    ensureFile({
+      type: "screenshot",
+      width: 375,
+      height: 1024,
+      key: "dummy-375x1024.png",
+      contentType: "image/png",
+    }),
+    ensureFile({
+      type: "screenshotDiff",
+      width: 375,
+      height: 1024,
+      key: "diff-1024-to-720.png",
+      contentType: "image/png",
+    }),
+  ]);
+
+  const [test] = await Test.query().insertAndFetch([
+    { name: "pricing.png", buildName: "default", projectId },
+  ]);
+  invariant(test);
+
+  const [baseScreenshot, compareScreenshot] =
+    await Screenshot.query().insertAndFetch([
+      {
+        screenshotBucketId: baseBucket.id,
+        testId: test.id,
+        name: test.name,
+        s3Id: baseFile.key,
+        fileId: baseFile.id,
+      },
+      {
+        screenshotBucketId: compareBucket.id,
+        testId: test.id,
+        name: test.name,
+        s3Id: compareFile.key,
+        fileId: compareFile.id,
+      },
+    ]);
+  invariant(baseScreenshot && compareScreenshot);
+
+  const [build] = await Build.query().insertAndFetch([
+    {
+      name: "default",
+      number: 1,
+      type: "check" as const,
+      jobStatus: "complete" as const,
+      baseScreenshotBucketId: baseBucket.id,
+      compareScreenshotBucketId: compareBucket.id,
+      projectId,
+      createdAt: seededAt,
+      updatedAt: seededAt,
+    },
+  ]);
+  invariant(build);
+
+  const screenshotDiff = await ScreenshotDiff.query().insertAndFetch({
+    buildId: build.id,
+    baseScreenshotId: baseScreenshot.id,
+    compareScreenshotId: compareScreenshot.id,
+    testId: test.id,
+    score: 0.3016,
+    jobStatus: "complete" as const,
+    s3Id: diffFile.key,
+    fileId: diffFile.id,
+    layoutShift: {
+      segments: [
+        { x: 0, width: 375, baseY: 416, headY: 720, height: 304, dy: 304 },
+      ],
+      inserted: [
+        { x: 0, y: 346, width: 375, height: 31 },
+        { x: 0, y: 501, width: 375, height: 26 },
+        { x: 0, y: 699, width: 375, height: 14 },
+      ],
+      removed: [{ x: 0, y: 346, width: 375, height: 31 }],
+      shiftedPixels: 113753,
+    },
+    createdAt: seededAt,
+    updatedAt: seededAt,
+  });
+
+  // Computes the build stats and conclusion the build page relies on.
+  await concludeBuild({ build, notify: false });
+
+  return { build, screenshotDiff };
+}
+
+/**
  * One snapshot captured across two browsers and two viewports — what a
  * Playwright matrix produces, and the only shape in which the toolbar's variant
  * switchers have anywhere to switch to. The four diffs become siblings of one
@@ -1682,10 +1815,14 @@ export async function createJourneyScenario(input: {
  *
  * With `withNewerBuild`, the `default` suite also ran on a later commit of the
  * branch, which leaves the first `default` build outdated.
+ *
+ * With `withPullRequest`, the branch has an open GitHub pull request, and the
+ * builds of the given project belong to it.
  */
 export async function createSiblingBuildsScenario(input: {
   projectId: string;
   withNewerBuild?: boolean;
+  withPullRequest?: boolean;
   /** Further suites the commit ran in this project. */
   extraSuites?: string[];
 }): Promise<{
@@ -1699,6 +1836,9 @@ export async function createSiblingBuildsScenario(input: {
   const { projectId, extraSuites = [] } = input;
   const seededAt = getSeedInstant();
   const branch = "feat/sparkle";
+  const githubPullRequestId = input.withPullRequest
+    ? await createGithubPullRequest(projectId)
+    : null;
   const baseCommit = "b1a7a4a1e5f0c3d2b9a8e7f6c5d4b3a2f1e0d9c8";
   const headCommit = "c2b8b5b2f6a1d4e3c0b9f8a7d6e5c4b3a2f1e0d9";
 
@@ -1790,6 +1930,8 @@ export async function createSiblingBuildsScenario(input: {
       baseScreenshotBucketId: baseBucket.id,
       compareScreenshotBucketId: compareBucket.id,
       projectId,
+      githubPullRequestId:
+        projectId === input.projectId ? githubPullRequestId : null,
       createdAt,
       updatedAt: createdAt,
     });
@@ -1901,6 +2043,7 @@ type RealWorldScreenshot = {
   score?: number;
   /** Attach a Playwright trace file (a non-screenshot file). */
   trace?: boolean;
+  description?: string;
 };
 
 const CHROMIUM = { name: "chromium", version: "131.0.6778.85" };
@@ -1929,6 +2072,8 @@ const realWorldScreenshots: RealWorldScreenshot[] = [
     browser: CHROMIUM,
     score: 0.0698,
     trace: true,
+    description:
+      "Dashboard after the analytics redesign (#142).\nKPI cards sit above the revenue chart, and the date range picker moved to the header: https://acme-analytics.dev/changelog/dashboard-redesign",
   },
   {
     name: "dashboard/overview.mobile.png",
@@ -2027,6 +2172,7 @@ function getRealWorldMetadata(s: RealWorldScreenshot): ScreenshotMetadata {
   if (isRealWorldImage(s)) {
     return {
       url: s.url,
+      description: s.description,
       viewport: s.viewport,
       colorScheme: "light",
       mediaType: "screen",
@@ -2038,10 +2184,208 @@ function getRealWorldMetadata(s: RealWorldScreenshot): ScreenshotMetadata {
   }
   return {
     url: s.url,
+    description: s.description,
     test,
     automationLibrary: REALWORLD_AUTOMATION_LIBRARY,
     sdk: REALWORLD_SDK,
   };
+}
+
+/**
+ * Three pull requests stacked on each other. The bottom one merges into `main`
+ * and changed the screenshot; the middle one, compared with it, changed
+ * nothing; the top one has not run the suite yet.
+ */
+export async function createStackedPullRequestsScenario(input: {
+  projectId: string;
+}): Promise<{ bottomBuild: Build; middleBuild: Build }> {
+  const { projectId } = input;
+  const seededAt = getSeedInstant();
+  const githubRepositoryId = await createGithubRepository(projectId);
+
+  const pullRequestProps = {
+    githubRepositoryId,
+    state: "open" as const,
+    merged: false,
+    draft: false,
+    headFromFork: false,
+    jobStatus: "complete" as const,
+    date: seededAt,
+    createdAt: seededAt,
+    updatedAt: seededAt,
+  };
+  const [bottom, middle] = await GithubPullRequest.query().insertAndFetch([
+    {
+      ...pullRequestProps,
+      number: 101,
+      title: "Add the order summary",
+      headRef: "feat/summary",
+      baseRef: "main",
+    },
+    {
+      ...pullRequestProps,
+      number: 102,
+      title: "Refactor the order summary card",
+      headRef: "feat/summary-card",
+      baseRef: "feat/summary",
+    },
+    {
+      ...pullRequestProps,
+      number: 103,
+      title: "Animate the order total",
+      headRef: "feat/summary-total",
+      baseRef: "feat/summary-card",
+    },
+  ]);
+  invariant(bottom && middle);
+
+  const [baseFile, compareFile, diffFile] = await Promise.all([
+    ensureFile({
+      type: "screenshot",
+      width: 375,
+      height: 1024,
+      key: "dummy-375x1024.png",
+      contentType: "image/png",
+    }),
+    ensureFile({
+      type: "screenshot",
+      width: 375,
+      height: 720,
+      key: "dummy-375x720.png",
+      contentType: "image/png",
+    }),
+    ensureFile({
+      type: "screenshotDiff",
+      width: 375,
+      height: 1024,
+      key: "diff-1024-to-720.png",
+      contentType: "image/png",
+    }),
+  ]);
+
+  const test = await Test.query().insertAndFetch({
+    name: "summary.png",
+    buildName: "default",
+    projectId,
+  });
+
+  const bucketProps = {
+    name: "default",
+    projectId,
+    complete: true,
+    valid: true,
+    screenshotCount: 1,
+    storybookScreenshotCount: 0,
+    createdAt: seededAt,
+    updatedAt: seededAt,
+  };
+  const [mainBucket, bottomBucket, middleBucket] =
+    await ScreenshotBucket.query().insertAndFetch([
+      {
+        ...bucketProps,
+        branch: "main",
+        commit: "a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2",
+      },
+      {
+        ...bucketProps,
+        branch: "feat/summary",
+        commit: "b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3",
+      },
+      {
+        ...bucketProps,
+        branch: "feat/summary-card",
+        commit: "c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4",
+      },
+    ]);
+  invariant(mainBucket && bottomBucket && middleBucket);
+
+  const screenshotProps = {
+    testId: test.id,
+    name: "summary.png",
+    createdAt: seededAt,
+    updatedAt: seededAt,
+  };
+  const [mainScreenshot, bottomScreenshot, middleScreenshot] =
+    await Screenshot.query().insertAndFetch([
+      {
+        ...screenshotProps,
+        screenshotBucketId: mainBucket.id,
+        s3Id: baseFile.key,
+        fileId: baseFile.id,
+      },
+      {
+        ...screenshotProps,
+        screenshotBucketId: bottomBucket.id,
+        s3Id: compareFile.key,
+        fileId: compareFile.id,
+      },
+      {
+        ...screenshotProps,
+        screenshotBucketId: middleBucket.id,
+        s3Id: compareFile.key,
+        fileId: compareFile.id,
+      },
+    ]);
+  invariant(mainScreenshot && bottomScreenshot && middleScreenshot);
+
+  const buildProps = {
+    name: "default",
+    type: "check" as const,
+    jobStatus: "complete" as const,
+    projectId,
+    createdAt: seededAt,
+    updatedAt: seededAt,
+  };
+  const diffProps = {
+    testId: test.id,
+    jobStatus: "complete" as const,
+    createdAt: seededAt,
+    updatedAt: seededAt,
+  };
+
+  const bottomBuild = await Build.query().insertAndFetch({
+    ...buildProps,
+    number: 1,
+    baseScreenshotBucketId: mainBucket.id,
+    compareScreenshotBucketId: bottomBucket.id,
+    githubPullRequestId: bottom.id,
+    baseBranch: "main",
+    baseBranchResolvedFrom: "pull-request",
+  });
+  await ScreenshotDiff.query().insert({
+    ...diffProps,
+    buildId: bottomBuild.id,
+    baseScreenshotId: mainScreenshot.id,
+    compareScreenshotId: bottomScreenshot.id,
+    score: 0.3,
+    s3Id: diffFile.key,
+    fileId: diffFile.id,
+  });
+
+  const middleBuild = await Build.query().insertAndFetch({
+    ...buildProps,
+    number: 2,
+    baseScreenshotBucketId: bottomBucket.id,
+    compareScreenshotBucketId: middleBucket.id,
+    githubPullRequestId: middle.id,
+    baseBranch: "feat/summary",
+    baseBranchResolvedFrom: "pull-request",
+  });
+  await ScreenshotDiff.query().insert({
+    ...diffProps,
+    buildId: middleBuild.id,
+    baseScreenshotId: bottomScreenshot.id,
+    compareScreenshotId: middleScreenshot.id,
+    score: 0,
+    s3Id: null,
+  });
+
+  await Promise.all([
+    concludeBuild({ build: bottomBuild, notify: false }),
+    concludeBuild({ build: middleBuild, notify: false }),
+  ]);
+
+  return { bottomBuild, middleBuild };
 }
 
 /**
@@ -2608,6 +2952,30 @@ function billedOn(offset: number, day: number): Date {
   );
 }
 
+/** One line of a seeded invoice, in cents, as a sweep mirrors it. */
+function seedLine(
+  amount: number,
+  options: {
+    /** How often its price bills; null for a one-off. */
+    interval: "month" | "year" | null;
+    usageType?: "licensed" | "metered";
+    from: Date;
+    to: Date;
+    proration?: boolean;
+  },
+): StripeInvoiceLine {
+  return {
+    amount,
+    periodStart: options.from.toISOString(),
+    periodEnd: options.to.toISOString(),
+    interval: options.interval,
+    usageType:
+      options.interval === null ? null : (options.usageType ?? "licensed"),
+    flatFee: false,
+    proration: options.proration ?? false,
+  };
+}
+
 /**
  * The book the staff pages read: the teams Argos bills, the invoices behind
  * them, the usage those invoices were raised on, and the Marketplace
@@ -2948,6 +3316,7 @@ async function createRevenueScenario(input: {
         stripeCustomerId: customerOf(team.slug),
         stripeSubscriptionId: subscriptionOf(team.slug),
         stripeCreatedAt: invoicedAt.toISOString(),
+        finalizedAt: invoicedAt.toISOString(),
         status: "paid",
         billingReason: "subscription_cycle",
         currency: team.currency,
@@ -2955,6 +3324,17 @@ async function createRevenueScenario(input: {
         totalExcludingTax: taxes === 0 ? amount : null,
         totalTaxesAmount: taxes === 0 ? null : taxes,
         creditedAmountExcludingTax: 0,
+        lines: [
+          seedLine(amount, {
+            interval: "month",
+            from: billedOn(month - 1, team.dayOfMonth),
+            to: invoicedAt,
+          }),
+        ],
+        // Paid by card, so Stripe settled the dollars into euros, at a rate
+        // that moves a little from one month to the next.
+        eurRate:
+          team.currency === "usd" ? 0.84 + 0.005 * Math.abs(month % 5) : null,
       });
       billedMonth = month;
       // The stretch the bill closes, not the one it opens: usage is invoiced
@@ -3054,7 +3434,7 @@ async function createRevenueScenario(input: {
         screenshotPrice: 0.004,
       },
     }),
-    // In dollars, so the euro figures rest on the page's fixed rate and say so.
+    // In dollars, so the euro figures rest on the rates Stripe settled and say so.
     createMonthlyTeam({
       slug: "globex",
       name: "Globex",
@@ -3150,6 +3530,7 @@ async function createRevenueScenario(input: {
     stripeCustomerId: customerOf("soylent"),
     stripeSubscriptionId: subscriptionOf("soylent"),
     stripeCreatedAt: billedOn(-1, 26).toISOString(),
+    finalizedAt: billedOn(-1, 26).toISOString(),
     status: "paid",
     billingReason: "subscription_update",
     currency: "eur",
@@ -3157,6 +3538,14 @@ async function createRevenueScenario(input: {
     totalExcludingTax: 8_000,
     totalTaxesAmount: 1_600,
     creditedAmountExcludingTax: 0,
+    lines: [
+      seedLine(8_000, {
+        interval: "month",
+        from: billedOn(-1, 26),
+        to: billedOn(0, 21),
+        proration: true,
+      }),
+    ],
   });
 
   await Promise.all([
@@ -3210,6 +3599,7 @@ async function createRevenueScenario(input: {
       stripeCustomerId: customerOf("umbrella"),
       stripeSubscriptionId: subscriptionOf("umbrella"),
       stripeCreatedAt: billedOn(-4, 9).toISOString(),
+      finalizedAt: billedOn(-4, 9).toISOString(),
       status: "paid",
       billingReason: "subscription_create",
       currency: "eur",
@@ -3218,6 +3608,37 @@ async function createRevenueScenario(input: {
       creditedAmountExcludingTax: 0,
       periodStart: billedOn(-4, 9).toISOString(),
       periodEnd: billedOn(8, 9).toISOString(),
+      lines: [
+        seedLine(2_400_000, {
+          interval: "year",
+          from: billedOn(-4, 9),
+          to: billedOn(8, 9),
+        }),
+      ],
+    },
+    // An upsell raised by hand two months into the term, stamped with its
+    // day as sales invoices are: it counts over the whole contract year.
+    {
+      stripeInvoiceId: "in_seed_umbrella_upsell",
+      stripeCustomerId: customerOf("umbrella"),
+      stripeSubscriptionId: null,
+      stripeCreatedAt: billedOn(-2, 20).toISOString(),
+      finalizedAt: billedOn(-2, 20).toISOString(),
+      status: "paid",
+      billingReason: "manual",
+      currency: "eur",
+      total: 600_000,
+      totalExcludingTax: 600_000,
+      creditedAmountExcludingTax: 0,
+      periodStart: billedOn(-2, 20).toISOString(),
+      periodEnd: billedOn(-2, 20).toISOString(),
+      lines: [
+        seedLine(600_000, {
+          interval: null,
+          from: billedOn(-2, 20),
+          to: billedOn(-2, 20),
+        }),
+      ],
     },
     // The term before the renewal below, so the months it paid for carry a
     // yearly figure too: a contract is worth something in every month it
@@ -3227,6 +3648,7 @@ async function createRevenueScenario(input: {
       stripeCustomerId: customerOf("vandelay"),
       stripeSubscriptionId: subscriptionOf("vandelay"),
       stripeCreatedAt: billedOn(-13, 15).toISOString(),
+      finalizedAt: billedOn(-13, 15).toISOString(),
       status: "paid",
       billingReason: "subscription_cycle",
       currency: "eur",
@@ -3235,28 +3657,54 @@ async function createRevenueScenario(input: {
       creditedAmountExcludingTax: 0,
       periodStart: billedOn(-13, 15).toISOString(),
       periodEnd: billedOn(-1, 15).toISOString(),
+      lines: [
+        seedLine(1_440_000, {
+          interval: "year",
+          from: billedOn(-13, 15),
+          to: billedOn(-1, 15),
+        }),
+      ],
     },
+    // The renewal bills the new year's plan, and the overage the year that
+    // just closed ran past its quota, on a yearly metered price.
     {
       stripeInvoiceId: "in_seed_vandelay_renewal",
       stripeCustomerId: customerOf("vandelay"),
       stripeSubscriptionId: subscriptionOf("vandelay"),
       stripeCreatedAt: billedOn(-1, 15).toISOString(),
+      finalizedAt: billedOn(-1, 15).toISOString(),
       status: "open",
       billingReason: "subscription_cycle",
       currency: "eur",
-      total: 1_680_000,
-      totalExcludingTax: 1_680_000,
+      total: 1_915_000,
+      totalExcludingTax: 1_915_000,
       creditedAmountExcludingTax: 0,
       periodStart: billedOn(-1, 15).toISOString(),
       periodEnd: billedOn(11, 15).toISOString(),
+      lines: [
+        seedLine(1_680_000, {
+          interval: "year",
+          from: billedOn(-1, 15),
+          to: billedOn(11, 15),
+        }),
+        seedLine(235_000, {
+          interval: "year",
+          usageType: "metered",
+          from: billedOn(-13, 15),
+          to: billedOn(-1, 15),
+        }),
+      ],
     },
     // A contract in dollars, so the yearly figures carry a converted share of
     // their own.
+    // Paid by wire, out of band: Stripe settled nothing, so it converts at
+    // the rate settled nearest to it.
     {
       stripeInvoiceId: "in_seed_wayne_term",
       stripeCustomerId: customerOf("wayne-enterprises"),
       stripeSubscriptionId: subscriptionOf("wayne-enterprises"),
       stripeCreatedAt: billedOn(-8, 5).toISOString(),
+      finalizedAt: billedOn(-8, 5).toISOString(),
       status: "paid",
       billingReason: "quote_accept",
       currency: "usd",
@@ -3265,6 +3713,13 @@ async function createRevenueScenario(input: {
       creditedAmountExcludingTax: 0,
       periodStart: billedOn(-8, 5).toISOString(),
       periodEnd: billedOn(4, 5).toISOString(),
+      lines: [
+        seedLine(3_000_000, {
+          interval: "year",
+          from: billedOn(-8, 5),
+          to: billedOn(4, 5),
+        }),
+      ],
     },
   ]);
 
@@ -3338,7 +3793,7 @@ export async function createMediaScenario(input: {
 }) {
   const { projectId, commentAuthorId, withPullRequest } = input;
   const githubPullRequestId = withPullRequest
-    ? await createMediaPullRequest(projectId)
+    ? await createGithubPullRequest(projectId)
     : null;
   const beforeTs = "2026-04-20T08:00:00.000Z";
   const afterV1Ts = "2026-04-20T09:00:00.000Z";
@@ -3457,14 +3912,14 @@ export async function createMediaScenario(input: {
       {
         mediaId: video.id,
         number: 1,
-        key: "dummy-375x1024.png",
+        // Not in the test bucket, so the CDN answers its poster with a 404.
+        key: "missing-recording.mp4",
         mimeType: "video/mp4",
         sizeBytes: "8388608",
         expiresAt: "2027-04-20T09:30:00.000Z",
         uploadedAt: videoTs,
-        // Marked ready, though the CDN answers its poster with an error page
-        // (the key is a PNG): the share page has to cope with a poster that
-        // fails to load, as ImageKit's did on 2026-10-29.
+        // Marked ready all the same: the share page has to cope with a poster
+        // that fails to load, as ImageKit's did on 2026-10-29.
         posterReadyAt: videoTs,
         billedUnits: 25,
         createdAt: videoTs,
@@ -3555,7 +4010,7 @@ export async function createMediaScenario(input: {
         mediaVersionId: afterV2.id,
         userId: commentAuthorId,
         threadId: pinned.id,
-        content: commentDoc("Agreed — it should align with the input above."),
+        content: commentDoc("Agreed, it should align with the input above."),
         createdAt: commentTs,
         updatedAt: commentTs,
       },
@@ -3799,7 +4254,7 @@ async function createDemoMediaScenario(input: {
         createdByUserId: authorUserId,
         name: "pricing.png",
         state: null,
-        description: "Pricing page — iterating on the plan lineup.",
+        description: "Pricing page: iterating on the plan lineup.",
         visibility: "public" as const,
         shareToken: "demo-versions",
         createdAt: hoursAgo(72),
@@ -3963,7 +4418,7 @@ async function createDemoMediaScenario(input: {
       mediaVersionId: afterVersion.id,
       userId: replierUserId,
       threadId: pinned.id,
-      content: commentDoc("Much better than the before — approving."),
+      content: commentDoc("Much better than the before. Approving."),
       createdAt: hoursAgo(23),
       updatedAt: hoursAgo(23),
     },
@@ -3997,9 +4452,11 @@ async function createDemoMediaScenario(input: {
  * The GitHub rows a pull request needs, plus the pull request.
  *
  * A seeded project is not connected to a repository, so this creates one and
- * links it — enough for the share header to render a real number, title and URL.
+ * links it — enough for the page to render a real number, title and URL. The
+ * repository is `acme-<projectId>/sparkle`.
  */
-async function createMediaPullRequest(projectId: string): Promise<string> {
+/** Connect the project to a GitHub repository of its own. */
+async function createGithubRepository(projectId: string): Promise<string> {
   const project = await Project.query().findById(projectId);
   invariant(project, "project should exist");
 
@@ -4021,15 +4478,18 @@ async function createMediaPullRequest(projectId: string): Promise<string> {
 
   await project.$query().patch({ githubRepositoryId: repository.id });
 
+  return repository.id;
+}
+
+async function createGithubPullRequest(projectId: string): Promise<string> {
   const pullRequest = await GithubPullRequest.query().insertAndFetch({
-    githubRepositoryId: repository.id,
+    githubRepositoryId: await createGithubRepository(projectId),
     number: 1234,
     title: "Tighten the checkout spacing",
     state: "open",
     merged: false,
     draft: false,
     jobStatus: "complete",
-    creatorId: githubAccount.id,
     date: "2026-04-19T09:00:00.000Z",
     createdAt: "2026-04-19T09:00:00.000Z",
     updatedAt: "2026-04-19T09:00:00.000Z",
@@ -4066,12 +4526,16 @@ export async function createInvoicesScenario(input: {
   await account.$query().patch({ stripeCustomerId });
 
   const invoices = [
+    // The only one taxed, as on an account Stripe Tax was turned on for
+    // midway: the older invoices carry no tax line.
     {
       stripeInvoiceId: `in_seed_${accountId}_5`,
       number: "ARGOS-0005",
       stripeCreatedAt: "2026-08-01T06:00:00.000Z",
       status: "open",
       total: 24_900,
+      totalExcludingTax: 20_750,
+      totalTaxesAmount: 4_150,
     },
     {
       stripeInvoiceId: `in_seed_${accountId}_4`,

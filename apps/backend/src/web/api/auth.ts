@@ -3,10 +3,18 @@ import axios from "axios";
 import express, { Router } from "express";
 import { z } from "zod";
 
-import { completeLogin, startSession, type AuthMethod } from "@/auth/login";
+import {
+  EXPIRED_LOGIN_MESSAGE,
+  getCallbackUrl,
+  getCheckedCallbackState,
+  issueCallbackState,
+  requireCallbackState,
+  type OAuthProvider,
+} from "@/auth/callback-binding";
+import { completeLogin, type AuthPayload } from "@/auth/login";
 import { assertNativeLoginAllowed } from "@/auth/native-login";
 import type { AuthSessionPayload } from "@/auth/payload";
-import { consumeSamlAuthCode } from "@/auth/saml";
+import { consumeSamlAuthCode, createSamlAuthCode } from "@/auth/saml";
 import { safeSessionAuthFromExpressReq } from "@/auth/session-request";
 import config from "@/config";
 import type { Account } from "@/database/models";
@@ -30,7 +38,11 @@ import {
   GITLAB_COM_URL,
   retrieveOAuthToken as retrieveGitlabOAuthToken,
 } from "@/gitlab";
-import { getGoogleAuthenticatedClient, getGoogleUserProfile } from "@/google";
+import {
+  getGoogleAuthenticatedClient,
+  getGoogleHostedDomain,
+  getGoogleUserProfile,
+} from "@/google";
 
 import { allowApp } from "../middlewares/cors";
 import { requireCsrf } from "../middlewares/csrf";
@@ -46,6 +58,8 @@ const OAuthBodySchema = z.object({
 });
 const SamlBodySchema = z.object({
   code: z.string(),
+  /** Sent once the signed-in user approved linking their account. */
+  confirmLink: z.boolean().default(false),
 });
 
 type OAuthBody = z.infer<typeof OAuthBodySchema>;
@@ -58,7 +72,7 @@ type OAuthResult = {
  * Create an OAuth handler.
  */
 function withOAuth(
-  method: AuthMethod,
+  method: OAuthProvider,
   retrieveAccount: (
     body: OAuthBody,
     auth: AuthSessionPayload | null,
@@ -69,6 +83,7 @@ function withOAuth(
     allowOnlyPost,
     requireCsrf,
     express.json(),
+    requireCallbackState(method),
     asyncHandler(async (req, res) => {
       assertNativeLoginAllowed();
       const auth = await safeSessionAuthFromExpressReq(req);
@@ -79,6 +94,15 @@ function withOAuth(
           auth ?? null,
         );
         invariant(account.userId, "Expected account to have userId");
+        if (auth && !getCheckedCallbackState(res).reauthenticate) {
+          // The provider was linked to the signed-in account. That is no
+          // signup, and the session stays the one it was linked from, with the
+          // method that opened it: replacing it would drop a SAML login.
+          // Signing in again, for a team that requires this provider, is what
+          // opens a new session.
+          res.send({ creation, hasAutoInvite: false } satisfies AuthPayload);
+          return;
+        }
         res.send(
           await completeLogin({
             req,
@@ -86,7 +110,6 @@ function withOAuth(
             userId: account.userId,
             method,
             creation,
-            alreadySignedIn: Boolean(auth),
           }),
         );
       } catch (error) {
@@ -107,7 +130,7 @@ router.use(
       clientId: config.get("github.clientId"),
       clientSecret: config.get("github.clientSecret"),
       code: body.code,
-      redirectUri: `${config.get("server.url")}/auth/github/callback`,
+      redirectUri: getCallbackUrl("github"),
     });
 
     const octokit = getTokenOctokit({
@@ -147,7 +170,7 @@ router.use(
       clientId: config.get("gitlab.appId"),
       clientSecret: config.get("gitlab.appSecret"),
       code: body.code,
-      redirectUri: `${config.get("server.url")}/auth/gitlab/callback`,
+      redirectUri: getCallbackUrl("gitlab"),
     });
 
     const api = getGitlabClient({ accessToken: response.access_token });
@@ -175,11 +198,18 @@ router.use(
       code: body.code,
       clientId: config.get("google.clientId"),
       clientSecret: config.get("google.clientSecret"),
-      redirectUri: `${config.get("server.url")}/auth/google/callback`,
+      redirectUri: getCallbackUrl("google"),
     });
-    const profile = await getGoogleUserProfile({ client });
+    const [profile, hostedDomain] = await Promise.all([
+      getGoogleUserProfile({ client }),
+      getGoogleHostedDomain({
+        client,
+        clientId: config.get("google.clientId"),
+      }),
+    ]);
     const googleUser = await getOrCreateGoogleUser(profile, {
       lastLoggedAt: new Date().toISOString(),
+      hostedDomain,
     });
     const { account, creation } = await getOrCreateUserAccountFromGoogleUser({
       googleUser,
@@ -196,35 +226,51 @@ router.use(
   allowOnlyPost,
   requireCsrf,
   express.json(),
+  requireCallbackState("saml"),
   asyncHandler(async (req, res) => {
     assertNativeLoginAllowed();
     const parsed = SamlBodySchema.parse(req.body);
     const payload = await consumeSamlAuthCode(parsed.code);
     if (!payload) {
-      res.status(401).send({
-        error: {
-          message: "Invalid or expired SAML auth code.",
-        },
-      });
+      res.status(401).send({ error: { message: EXPIRED_LOGIN_MESSAGE } });
       return;
     }
     const [auth, teamAccount] = await Promise.all([
       safeSessionAuthFromExpressReq(req),
       AccountModel.query().findById(payload.teamAccountId).throwIfNotFound(),
     ]);
-    const account = await getOrCreateUserAccountFromSaml({
+    const login = await getOrCreateUserAccountFromSaml({
       email: payload.email,
       teamAccount,
       ssoSubject: payload.ssoSubject,
       signedInUserId: auth?.user.id ?? null,
+      linkConfirmed: parsed.confirmLink,
     });
+    if (login.type === "confirm-link") {
+      // This request spent its code and its state: the confirmation gets new
+      // ones, the state bound to this browser.
+      const { redirect } = getCheckedCallbackState(res);
+      res.send({
+        linkConfirmation: {
+          teamName: teamAccount.displayName,
+          code: await createSamlAuthCode(payload),
+          state: issueCallbackState(res, { provider: "saml", redirect }),
+        },
+      });
+      return;
+    }
+    const { account, creation } = login;
     invariant(account.userId, "Expected account to have userId");
-    // Not `completeLogin`: SAML answers with a redirect rather than an
-    // AuthPayload, and `getOrCreateUserAccountFromSaml` already recorded
-    // `lastAuthMethod` as "saml".
-    await startSession(req, res, account.userId);
-    res.send({
-      redirect: payload.redirect,
-    });
+    invariant(teamAccount.teamId, "SAML is only available for team accounts");
+    res.send(
+      await completeLogin({
+        req,
+        res,
+        userId: account.userId,
+        method: "saml",
+        samlTeamId: teamAccount.teamId,
+        creation,
+      }),
+    );
   }),
 );

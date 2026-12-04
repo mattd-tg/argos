@@ -11,6 +11,7 @@ import { GraphQLWsLink } from "@apollo/client/link/subscriptions";
 import { ApolloProvider as BaseApolloProvider } from "@apollo/client/react";
 import { getMainDefinition } from "@apollo/client/utilities";
 import { invariant } from "@argos/util/invariant";
+import { OperationTypeNode } from "graphql";
 import { createClient } from "graphql-ws";
 
 import fragments from "@/gql-fragments.json";
@@ -36,13 +37,21 @@ const ApolloProvider = (props: { children: React.ReactNode }) => {
 
     const retryLink = new RetryLink({
       attempts: {
-        retryIf: (error: unknown) => {
+        retryIf: (error: unknown, operation) => {
+          // A mutation that failed with a 5xx or a network error may still be
+          // running on the server (a load balancer gave up on a slow request),
+          // so resending it could apply it twice.
+          if (operation.operationType !== OperationTypeNode.QUERY) {
+            return false;
+          }
           if (
             error instanceof Error &&
             "statusCode" in error &&
             typeof error.statusCode === "number" &&
             error.statusCode >= 400 &&
-            error.statusCode < 500
+            error.statusCode < 500 &&
+            // A timeout, not a rejection: the next attempt can pass.
+            error.statusCode !== 408
           ) {
             return false;
           }
@@ -96,6 +105,11 @@ const ApolloProvider = (props: { children: React.ReactNode }) => {
           // Replace it wholesale instead of merging, which silences Apollo's
           // "cache data may be lost" warning when partial stats are queried.
           BuildStats: {
+            merge: false,
+          },
+          // An avatar has no id either, and every query reads it through the
+          // same fragment: replacing it after an upload loses nothing.
+          AccountAvatar: {
             merge: false,
           },
           Team: {

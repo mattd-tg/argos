@@ -43,6 +43,7 @@ const config: CodegenConfig = {
           AccountSubscription: "../../database/models/index.js#Subscription",
           AutoInvite: "../../database/services/team-domain.js#AutoInvite",
           AuditTrail: "../../database/models/index.js#AuditTrail",
+          DiffConfig: "@argos/schemas/diff#DiffConfig",
           AuthorizedApp: "../../database/models/index.js#OAuthGrant",
           AutomationRule: "../../database/models/index.js#AutomationRule",
           AutomationRun: "../../database/models/index.js#AutomationRun",
@@ -51,6 +52,8 @@ const config: CodegenConfig = {
           Build: "../../database/models/index.js#Build",
           BuildReview: "../../database/models/index.js#BuildReview",
           Comment: "../../database/models/index.js#Comment",
+          Commit: "../../database/models/index.js#Commit",
+          CommentAnchor: "../../database/models/index.js#CommentAnchor",
           CommentReactionGroup:
             "../../comment/reactions.js#CommentReactionGroup",
           Deployment: "../../database/models/index.js#Deployment",
@@ -90,9 +93,21 @@ const config: CodegenConfig = {
           SlackInstallation: "../../database/models/index.js#SlackInstallation",
           TeamStaffInfo: "../../database/models/index.js#Account",
           TeamStaffPeriodUsage: "../../database/models/index.js#Account",
-          TeamStaffContact: "../../database/models/index.js#StaffTeamContact",
+          TeamStaffContact: "../../database/models/index.js#TeamOutreach",
+          TeamStaffMember: "../../database/models/index.js#TeamUser",
           StaffCancellation: "../../database/models/index.js#Subscription",
+          StaffEnterpriseOffer: "../../database/models/index.js#Subscription",
+          StaffEnterprise:
+            "../../database/services/enterprise-offer.js#StaffEnterprise",
+          StaffEnterpriseContract:
+            "../../database/services/enterprise-offer.js#StaffEnterpriseTeam",
+          StaffEnterpriseTrial:
+            "../../database/services/enterprise-offer.js#StaffEnterpriseTrial",
           Project: "../../database/models/index.js#Project",
+          ProjectToken: "../../database/models/index.js#ProjectToken",
+          Webhook: "../../database/models/index.js#Webhook",
+          WebhookDelivery: "../../database/models/index.js#WebhookDelivery",
+          WebhookDeliveryEvent: "../../database/models/index.js#ProjectEvent",
           ProjectCustomDomain: "../../database/models/index.js#ProjectDomain",
           Team: "../../database/models/index.js#Account",
           TeamDomain: "../../database/models/index.js#TeamDomain",
@@ -100,6 +115,9 @@ const config: CodegenConfig = {
           TeamSamlConfig: "../../database/models/index.js#TeamSamlConfig",
           TeamScimToken: "../../database/models/index.js#TeamScimToken",
           TeamMember: "../../database/models/index.js#TeamUser",
+          TeamMemberAccessToken:
+            "../../database/models/index.js#UserAccessToken",
+          TeamMemberAuthorizedApp: "../../database/models/index.js#OAuthGrant",
           TeamGithubMember:
             "../../database/models/index.js#GithubAccountMember",
           Test: "../../database/models/index.js#Test",

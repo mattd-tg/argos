@@ -1,10 +1,7 @@
 import { invariant } from "@argos/util/invariant";
 
 import { type Project } from "@/database/models";
-// Imported from the module rather than the `@/gitlab` barrel: the models load
-// this file through the automation actions, and the barrel's client reaches
-// `@/notification`, whose jobs read the models before they are initialized.
-import { getGitlabProjectUrl } from "@/gitlab/util";
+import { getGitlabProjectUrl } from "@/gitlab";
 import { UnretryableError } from "@/job-core";
 import { getOriginRepositoryUrl } from "@/origin/url";
 
@@ -71,6 +68,19 @@ export function getPullRequestUrl(
     return null;
   }
   return `${repositoryUrl}/pull/${pullRequest.number}`;
+}
+
+/**
+ * Get the web URL of a commit of the repository backing a project.
+ *
+ * Same expectations as {@link getRepositoryUrl}.
+ */
+export function getCommitUrl(project: Project, sha: string): string | null {
+  const repositoryUrl = getRepositoryUrl(project);
+  if (!repositoryUrl) {
+    return null;
+  }
+  return `${repositoryUrl}/commit/${sha}`;
 }
 
 /** The relations {@link getRepositoryUrl} reads. */

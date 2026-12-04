@@ -11,6 +11,7 @@ import {
   CANCELLATION_REASONS,
   Plan,
   Subscription,
+  TeamOutreach,
 } from "@/database/models";
 import { computeAdditionalScreenshots } from "@/database/services/additional-screenshots";
 import {
@@ -229,7 +230,7 @@ export function timestampToISOString(date: number): string {
 }
 
 export const stripe = new Stripe(config.get("stripe.apiKey"), {
-  apiVersion: "2026-10-28.endive",
+  apiVersion: "2026-11-18.endive",
   typescript: true,
 });
 
@@ -290,6 +291,34 @@ async function checkSubscriptionPaymentMethodFilled(
 const CurrencySchema = z.enum(["usd", "eur"]);
 
 /**
+ * Read the `includedScreenshots` metadata of a plan price, set by hand in the
+ * Stripe dashboard. A value that is not an integer (such as "1 000 000") leaves
+ * the subscription on the default quota of its plan, which then meters overage
+ * past the wrong limit: report it so the price gets fixed.
+ */
+function getIncludedScreenshotsFromPrice(
+  price: Stripe.Price,
+  stripeSubscriptionId: string,
+): number | null {
+  const value = price.metadata["includedScreenshots"];
+  if (!value) {
+    return null;
+  }
+  const includedScreenshots = Number(value);
+  if (!Number.isInteger(includedScreenshots)) {
+    captureException(
+      new Error("Invalid includedScreenshots metadata on a Stripe price"),
+      {
+        fingerprint: ["stripe-invalid-included-screenshots", price.id],
+        extra: { priceId: price.id, stripeSubscriptionId, value },
+      },
+    );
+    return null;
+  }
+  return includedScreenshots;
+}
+
+/**
  * Retried the price informations collected from a Stripe subscription
  * and stored in Argos database.
  */
@@ -321,39 +350,32 @@ async function getPriceInfosFromStripeSubscription(
     }
     case "per_unit": {
       if (!price.tiers_mode) {
-        if (
-          "includedScreenshots" in price.metadata &&
-          price.metadata["includedScreenshots"]
-        ) {
-          const includedScreenshots = Number(
-            price.metadata["includedScreenshots"],
+        const includedScreenshots = getIncludedScreenshotsFromPrice(
+          price,
+          stripeSubscription.id,
+        );
+        if (includedScreenshots !== null) {
+          const screenshotItem = getSingleItemFromStripeSubscription(
+            stripeSubscription,
+            "screenshot",
+          );
+          const storybookScreenshotItem = getSingleItemFromStripeSubscription(
+            stripeSubscription,
+            "storybook_screenshot",
           );
 
-          // If includedScreenshots is not present on the metadata,
-          // then it is considered invalid
-          if (Number.isInteger(includedScreenshots)) {
-            const screenshotItem = getSingleItemFromStripeSubscription(
-              stripeSubscription,
-              "screenshot",
-            );
-            const storybookScreenshotItem = getSingleItemFromStripeSubscription(
-              stripeSubscription,
-              "storybook_screenshot",
-            );
-
-            return {
-              startDate,
-              currency,
-              flatPrice,
-              includedScreenshots: includedScreenshots,
-              additionalScreenshotPrice: screenshotItem
-                ? getUnitAmountFromPrice(screenshotItem.price)
-                : null,
-              additionalStorybookScreenshotPrice: storybookScreenshotItem
-                ? getUnitAmountFromPrice(storybookScreenshotItem.price)
-                : null,
-            };
-          }
+          return {
+            startDate,
+            currency,
+            flatPrice,
+            includedScreenshots,
+            additionalScreenshotPrice: screenshotItem
+              ? getUnitAmountFromPrice(screenshotItem.price)
+              : null,
+            additionalStorybookScreenshotPrice: storybookScreenshotItem
+              ? getUnitAmountFromPrice(storybookScreenshotItem.price)
+              : null,
+          };
         }
       }
       return {
@@ -470,9 +492,6 @@ function getCancellationDataFromStripe(
 
   return {
     endDate: rawEndDate ? timestampToISOString(rawEndDate) : null,
-    // A cancellation called off takes the staff follow-up with it: if the team
-    // cancels again, nobody has written to it about that one yet.
-    ...(!rawEndDate && { staffContactedAt: null }),
     canceledAt: stripeSubscription.canceled_at
       ? timestampToISOString(stripeSubscription.canceled_at)
       : null,
@@ -508,7 +527,7 @@ async function getArgosSubscriptionDataFromStripe(
   } satisfies Partial<Subscription>;
 }
 
-export async function createArgosSubscriptionFromStripe({
+async function createArgosSubscriptionFromStripe({
   account,
   subscriberId,
   stripeSubscription,
@@ -533,12 +552,30 @@ export async function createArgosSubscriptionFromStripe({
   return newSubscription;
 }
 
+/**
+ * Cancel a subscription now; one that is already canceled counts as done.
+ *
+ * Stripe refuses to cancel a canceled subscription with the same 404
+ * `resource_missing` it gives an unknown id, though a retrieve still returns
+ * it, so the retrieve tells the two apart. It has to come after the cancel:
+ * checked first, a concurrent cancel — the same deletion replayed — lands in
+ * between and the 404 escapes.
+ */
 export async function cancelStripeSubscription(subscriptionId: string) {
-  const subscription = await stripe.subscriptions.retrieve(subscriptionId);
-  if (subscription.status === "canceled") {
-    return;
+  try {
+    await stripe.subscriptions.cancel(subscriptionId);
+  } catch (error) {
+    if (
+      error instanceof Stripe.errors.StripeInvalidRequestError &&
+      error.code === "resource_missing"
+    ) {
+      const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+      if (subscription.status === "canceled") {
+        return;
+      }
+    }
+    throw error;
   }
-  await stripe.subscriptions.cancel(subscriptionId);
 }
 
 export type StripeCancellationFeedback =
@@ -656,11 +693,16 @@ async function getAmountDue(
  */
 async function endStripeTrial(
   argosSubscription: Subscription,
+  trialingStripeSubscription: Stripe.Subscription,
 ): Promise<Subscription> {
   invariant(
     argosSubscription.stripeSubscriptionId,
     "not a stripe subscription",
   );
+  // The webhook that marks the payment method filled, which let usage get
+  // here, can land before the one that turns tax on: the invoice the trial
+  // opens now must not be the untaxed one.
+  await enablePendingAutomaticTax(trialingStripeSubscription);
   const stripeSubscription = await stripe.subscriptions.update(
     argosSubscription.stripeSubscriptionId,
     { trial_end: "now" },
@@ -751,7 +793,7 @@ export async function endTrialToUnlockUsage(
         // lock hold, budgeted for the Stripe calls only.
         const synced =
           stripeSubscription.status === "trialing"
-            ? await endStripeTrial(freshSubscription)
+            ? await endStripeTrial(freshSubscription, stripeSubscription)
             : await updateArgosSubscriptionFromStripe(
                 freshSubscription,
                 stripeSubscription,
@@ -760,7 +802,7 @@ export async function endTrialToUnlockUsage(
 
         return { unlocked: checkIsBillableStatus(synced.status), synced };
       },
-      // The task can run two Stripe calls, keep the timeout well clear of
+      // The task can run three Stripe calls, keep the timeout well clear of
       // third-party latency: past it, the lock rejects while the task keeps
       // running, and the conversion would be reported as a failure.
       { timeout: 60000 },
@@ -807,8 +849,8 @@ export async function endTrialToUnlockUsage(
 }
 
 /**
- * Tell the account owners that their trial has been converted, they are now
- * being charged for the screenshots they take.
+ * Tell the account billing users that their trial has been converted, they
+ * are now being charged for the screenshots they take.
  */
 async function notifyTrialEnded(
   account: Account,
@@ -819,7 +861,7 @@ async function notifyTrialEnded(
   // instead of going through the manager.
   const [plan, recipients] = await Promise.all([
     subscription.$relatedQuery("plan"),
-    account.$getOwnerIds(),
+    account.$getUserIdsWithPermission("billing"),
   ]);
   invariant(plan, "Plan not found");
 
@@ -852,7 +894,7 @@ async function getArgosSubscriptionFromStripeSubscriptionId(
 /**
  * Get Stripe prices for the default team plan.
  */
-export async function getDefaultTeamPlanItems(
+async function getDefaultTeamPlanItems(
   plan: Plan,
 ): Promise<{ price: string; quantity?: number }[]> {
   invariant(
@@ -1009,16 +1051,29 @@ export async function getStripeProPlanOrThrow(): Promise<Plan> {
   return plan;
 }
 
+/**
+ * Every subscription of a customer that is not canceled, across pages: a
+ * customer reused for many teams' trials can have more than the ten of a
+ * single page.
+ */
+function listCustomerSubscriptions(
+  customerId: string,
+  params?: Omit<Stripe.SubscriptionListParams, "customer" | "limit">,
+): Promise<Stripe.Subscription[]> {
+  return stripe.subscriptions
+    .list({ ...params, customer: customerId, limit: 100 })
+    .autoPagingToArray({ limit: 10000 });
+}
+
 async function updateSubscriptionsFromCustomer(
   customerId: string,
   options?: { allowNotFound?: boolean },
 ): Promise<void> {
-  const stripeSubscriptions = await stripe.subscriptions.list({
-    customer: customerId,
+  const stripeSubscriptions = await listCustomerSubscriptions(customerId, {
     expand: ["data.customer"],
   });
 
-  for (const stripeSubscription of stripeSubscriptions.data) {
+  for (const stripeSubscription of stripeSubscriptions) {
     const argosSubscription =
       await getArgosSubscriptionFromStripeSubscriptionId(stripeSubscription.id);
     if (!argosSubscription) {
@@ -1084,6 +1139,14 @@ async function updateArgosSubscriptionFromStripe(
         await notifyPaymentMethodAdded({ provider: "stripe", account });
       }
     })(),
+    // A cancellation called off takes the staff follow-up with it: if the team
+    // cancels again, nobody has written to it about that one yet.
+    argosSubscription.endDate !== null && data.endDate === null
+      ? TeamOutreach.query().delete().where({
+          subscriptionId: argosSubscription.id,
+          type: "cancellation",
+        })
+      : null,
   ]);
   return updatedSubscription;
 }
@@ -1154,6 +1217,9 @@ export async function handleStripeEvent({
         typeof paymentMethod.customer === "string",
         "customer is not a string",
       );
+      // Before the sync marks the payment method filled, which lets usage end
+      // the trial: the invoice that opens must already be taxed.
+      await enableCustomerPendingAutomaticTax(paymentMethod.customer);
       await updateSubscriptionsFromCustomer(paymentMethod.customer, {
         // This event can be sent before the subscription is created in Argos.
         allowNotFound: true,
@@ -1170,6 +1236,10 @@ export async function handleStripeEvent({
       return;
     }
     case "customer.updated": {
+      const customer = data.object as Stripe.Customer;
+      // An address or a default payment method can give Stripe the location
+      // a subscription created without tax waits for.
+      await enableCustomerPendingAutomaticTax(customer.id);
       // Only update from customer if the "default_payment_method" changes,
       // for everything else we will get a "customer.subscription.updated".
       if (
@@ -1178,7 +1248,6 @@ export async function handleStripeEvent({
         data.previous_attributes.invoice_settings &&
         "default_payment_method" in data.previous_attributes.invoice_settings
       ) {
-        const customer = data.object as Stripe.Customer;
         await updateSubscriptionsFromCustomer(customer.id);
       }
       return;
@@ -1226,6 +1295,33 @@ export async function handleStripeEvent({
         argosSubscription,
         `no Argos subscription found for Stripe subscription id ${stripeSubscription.id}`,
       );
+
+      // Ending the trial opened its first paid invoice with the tax setting
+      // the subscription had, so one still waiting for tax was billed without.
+      // Turning tax on now only fixes the next invoices: this one has to be
+      // corrected by hand.
+      if (
+        data.previous_attributes &&
+        "status" in data.previous_attributes &&
+        data.previous_attributes.status === "trialing" &&
+        stripeSubscription.status !== "canceled" &&
+        checkIsAutomaticTaxPending(stripeSubscription)
+      ) {
+        captureException(
+          new Error("Trial converted without tax: no customer location"),
+          {
+            extra: {
+              accountId: argosSubscription.accountId,
+              stripeSubscriptionId: stripeSubscription.id,
+              latestInvoiceId: stripeSubscription.latest_invoice,
+            },
+          },
+        );
+      }
+
+      // A payment method set on the subscription itself locates the customer
+      // too. Before the sync, as on "payment_method.attached".
+      await enablePendingAutomaticTax(stripeSubscription);
 
       await Promise.all([
         updateArgosSubscriptionFromStripe(
@@ -1305,21 +1401,25 @@ export async function handleStripeEvent({
   }
 }
 
+/** How long the trial a team takes out on its own lasts. */
+export const TRIAL_DAYS = 14;
+
 /**
  * Get Stripe subscription data common to all subscriptions.
  */
-export function getSubscriptionData(args: {
+function getSubscriptionData(args: {
   accountId: string;
   subscriberId: string;
-  trial: boolean;
+  /** Length of the trial the subscription opens on, null for none. */
+  trialDays: number | null;
 }) {
   return {
-    ...(args.trial
+    ...(args.trialDays !== null
       ? {
           trial_settings: {
             end_behavior: { missing_payment_method: "cancel" as const },
           },
-          trial_period_days: 14,
+          trial_period_days: args.trialDays,
         }
       : {}),
     metadata: {
@@ -1327,6 +1427,150 @@ export function getSubscriptionData(args: {
       subscriberId: args.subscriberId,
     },
   } satisfies Partial<Stripe.SubscriptionCreateParams>;
+}
+
+/**
+ * Stripe Tax is active on the account, but it only taxes the objects created
+ * with it enabled: a subscription or checkout session without it is billed
+ * the bare price, whatever the customer's country.
+ */
+const AUTOMATIC_TAX = { enabled: true } as const;
+
+/**
+ * Flags a subscription created without tax because its customer had no
+ * location yet. Only flagged subscriptions are switched on later, so the ones
+ * created before tax was enabled are left for the Dashboard.
+ */
+const AUTOMATIC_TAX_PENDING_KEY = "automaticTaxPending";
+
+function checkIsTaxLocationError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    error.code === "customer_tax_location_invalid"
+  );
+}
+
+/**
+ * Create a subscription that Stripe taxes.
+ *
+ * Stripe refuses to enable tax for a customer it can't locate, which is every
+ * trial opened server side from an email alone. That subscription is created
+ * untaxed and flagged instead: `enablePendingAutomaticTax` turns tax on once a
+ * card or an address locates the customer, before the first paid invoice.
+ */
+async function createTaxedStripeSubscription(
+  params: Stripe.SubscriptionCreateParams,
+): Promise<Stripe.Subscription> {
+  try {
+    return await stripe.subscriptions.create({
+      ...params,
+      automatic_tax: AUTOMATIC_TAX,
+    });
+  } catch (error) {
+    if (!checkIsTaxLocationError(error)) {
+      throw error;
+    }
+    return stripe.subscriptions.create({
+      ...params,
+      metadata: { ...params.metadata, [AUTOMATIC_TAX_PENDING_KEY]: "true" },
+    });
+  }
+}
+
+function checkIsAutomaticTaxPending(
+  stripeSubscription: Stripe.Subscription,
+): boolean {
+  return Boolean(
+    stripeSubscription.metadata[AUTOMATIC_TAX_PENDING_KEY] &&
+    !stripeSubscription.automatic_tax.enabled,
+  );
+}
+
+/**
+ * Turn tax on for a subscription created without it, if Stripe can now locate
+ * its customer. Otherwise it stays flagged, for the next card or address
+ * change to try again.
+ */
+async function enablePendingAutomaticTax(
+  stripeSubscription: Stripe.Subscription,
+): Promise<void> {
+  if (!checkIsAutomaticTaxPending(stripeSubscription)) {
+    return;
+  }
+  try {
+    await stripe.subscriptions.update(stripeSubscription.id, {
+      automatic_tax: AUTOMATIC_TAX,
+      // An empty value deletes the key.
+      metadata: { [AUTOMATIC_TAX_PENDING_KEY]: "" },
+    });
+  } catch (error) {
+    if (!checkIsTaxLocationError(error)) {
+      throw error;
+    }
+  }
+}
+
+async function enableCustomerPendingAutomaticTax(
+  customerId: string,
+): Promise<void> {
+  const stripeSubscriptions = await listCustomerSubscriptions(customerId);
+  await Promise.all(stripeSubscriptions.map(enablePendingAutomaticTax));
+}
+
+/**
+ * Open a trial of the Pro plan for a team, server side rather than through
+ * checkout, and record it.
+ */
+export async function createStripeTrialSubscription(args: {
+  teamAccount: Account;
+  subscriberId: string;
+  stripeCustomerId: string;
+  days: number;
+}): Promise<Subscription> {
+  const { teamAccount, subscriberId, stripeCustomerId, days } = args;
+  const plan = await getStripeProPlanOrThrow();
+  const items = await getDefaultTeamPlanItems(plan);
+  const stripeSubscription = await createTaxedStripeSubscription({
+    customer: stripeCustomerId,
+    items,
+    ...getSubscriptionData({
+      trialDays: days,
+      accountId: teamAccount.id,
+      subscriberId,
+    }),
+  });
+  return createArgosSubscriptionFromStripe({
+    stripeSubscription,
+    account: teamAccount,
+    subscriberId,
+  });
+}
+
+/**
+ * Push back the end of a running trial by `days` days.
+ *
+ * Read off Stripe rather than our row: the extension is added to the end
+ * Stripe holds, which a webhook still in flight may not have written yet.
+ */
+export async function extendStripeTrial(args: {
+  stripeSubscriptionId: string;
+  days: number;
+}): Promise<Subscription> {
+  const { stripeSubscriptionId, days } = args;
+  const current = await stripe.subscriptions.retrieve(stripeSubscriptionId);
+  invariant(
+    current.status === "trialing" && current.trial_end,
+    `Stripe subscription ${stripeSubscriptionId} is not trialing`,
+  );
+  const stripeSubscription = await stripe.subscriptions.update(
+    stripeSubscriptionId,
+    {
+      trial_end: current.trial_end + days * 24 * 60 * 60,
+      proration_behavior: "none",
+    },
+  );
+  return syncArgosSubscriptionFromStripe(stripeSubscription);
 }
 
 /**
@@ -1359,7 +1603,7 @@ export async function createStripeCheckoutSession(args: {
   return stripe.checkout.sessions.create({
     line_items: items,
     subscription_data: getSubscriptionData({
-      trial,
+      trialDays: trial ? TRIAL_DAYS : null,
       accountId: teamAccount.id,
       subscriberId: subscriberAccount.userId,
     }),
@@ -1371,10 +1615,56 @@ export async function createStripeCheckoutSession(args: {
     success_url: successUrl,
     cancel_url: cancelUrl,
     payment_method_collection: trial ? "if_required" : "always",
-    ...(teamAccount.stripeCustomerId && {
-      customer: teamAccount.stripeCustomerId,
-    }),
+    automatic_tax: AUTOMATIC_TAX,
+    // Asked even for a trial taken without a card: the address is what Stripe
+    // Tax locates the customer by, and a VAT number makes an EU sale a
+    // reverse charge.
+    billing_address_collection: "required",
+    tax_id_collection: { enabled: true },
+    ...(await getCheckoutCustomerParams(teamAccount)),
   });
+}
+
+/**
+ * The customer a team's checkout bills, with what it enters there (billing
+ * address, legal name, VAT number) saved on it. Stripe requires both updates to
+ * collect a VAT number for an existing customer.
+ *
+ * Trials opened server side reuse their owner's customer, found by email, for
+ * every team the owner creates. A customer that also bills another team is
+ * left alone: Stripe taxes the checkout at the address saved on the customer,
+ * which would be the other team's. Without a customer, the checkout creates one
+ * for this team, which the "checkout.session.completed" webhook records on it.
+ */
+async function getCheckoutCustomerParams(
+  teamAccount: Account,
+): Promise<
+  Pick<Stripe.Checkout.SessionCreateParams, "customer" | "customer_update">
+> {
+  const customerId = teamAccount.stripeCustomerId;
+  if (!customerId) {
+    return {};
+  }
+  const [otherTeam, stripeSubscriptions] = await Promise.all([
+    Account.query()
+      .where({ stripeCustomerId: customerId })
+      .whereNotNull("teamId")
+      .whereNot("id", teamAccount.id)
+      .first(),
+    listCustomerSubscriptions(customerId),
+  ]);
+  const shared =
+    Boolean(otherTeam) ||
+    stripeSubscriptions.some(
+      (subscription) => subscription.metadata["accountId"] !== teamAccount.id,
+    );
+  if (shared) {
+    return {};
+  }
+  return {
+    customer: customerId,
+    customer_update: { address: "auto", name: "auto" },
+  };
 }
 
 async function getCustomerByEmail(

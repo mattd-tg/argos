@@ -1,10 +1,13 @@
+import { TEAM_AUTH_METHODS } from "@argos/schemas/team-auth-method";
 import { assertNever } from "@argos/util/assertNever";
 import { invariant } from "@argos/util/invariant";
-import { RelationExpression, TransactionOrKnex } from "objection";
+import { TransactionOrKnex } from "objection";
 
+import type { AuthViewer } from "@/auth/payload";
 import {
   Account,
   BuildReview,
+  ClosedAccount,
   GithubAccount,
   GitlabUser,
   GoogleUser,
@@ -20,7 +23,10 @@ import {
   UserEmail,
   UserPasskey,
 } from "@/database/models";
+import type { AccountPermission } from "@/database/models/Account";
+import type { ClosedAccountReason } from "@/database/models/ClosedAccount";
 import { resolveAccountSlug } from "@/database/services/account";
+import { getClosedAccountRecord } from "@/database/services/closed-account";
 import { transaction } from "@/database/transaction";
 import { isValidPgBigInt } from "@/database/util/biginteger";
 import parentLogger from "@/logger";
@@ -66,25 +72,38 @@ async function deleteUserAccessTokenScopesByAccountId(args: {
  */
 export async function getAdminAccount(args: {
   id: string;
-  user: User | undefined | null;
-  withGraphFetched?: RelationExpression<Account>;
+  auth: AuthViewer | null;
+}): Promise<Account> {
+  return getAccountWithPermission({ ...args, permission: "admin" });
+}
+
+export async function getAccountWithPermission(args: {
+  id: string;
+  auth: AuthViewer | null;
+  permission: AccountPermission;
 }): Promise<Account> {
   if (!isValidPgBigInt(args.id)) {
     throw invalidId();
   }
-  if (!args.user) {
+  if (!args.auth) {
     throw unauthenticated();
   }
-  const query = Account.query().findById(args.id).throwIfNotFound();
-  if (args.withGraphFetched) {
-    query.withGraphFetched(args.withGraphFetched);
-  }
-  const account = await query;
-  const permissions = await account.$getPermissions(args.user);
-  if (!permissions.includes("admin")) {
-    throw forbidden("user is not an admin of the account");
-  }
+  const account = await Account.query().findById(args.id).throwIfNotFound();
+  await assertAccountPermission(account, args.auth, args.permission);
   return account;
+}
+
+export async function assertAccountPermission(
+  account: Account,
+  auth: AuthViewer | null,
+  permission: AccountPermission,
+): Promise<void> {
+  const permissions = await account.$getPermissions(auth);
+  if (!permissions.includes(permission)) {
+    throw forbidden(
+      `user does not have the ${permission} permission on the account`,
+    );
+  }
 }
 
 export async function getAccessibleAccounts(args: {
@@ -115,24 +134,38 @@ export async function getAccessibleAccounts(args: {
 }
 
 /**
- * Delete an account and all associated projects and subscriptions.
+ * Delete an account the viewer administers.
  */
 export async function deleteAccount(args: {
   id: string;
-  user: User | undefined | null;
+  auth: AuthViewer | null;
 }): Promise<void> {
-  const account = await getAdminAccount({
-    id: args.id,
-    user: args.user,
-    withGraphFetched: "[projects,slackInstallation,user]",
-  });
+  const account = await getAdminAccount({ id: args.id, auth: args.auth });
+  await unsafe_deleteAccount({ account, reason: "requested" });
+}
+
+/**
+ * Delete an account and all associated projects and subscriptions, keeping
+ * the identity record the law requires. Checks no permission.
+ */
+export async function unsafe_deleteAccount(args: {
+  account: Account;
+  reason: ClosedAccountReason;
+}): Promise<void> {
+  const account = await args.account.$fetchGraph(
+    "[projects,slackInstallation,githubAccount,user.[emails,gitlabUser,googleUser]]",
+  );
   const projects = account.projects;
-  invariant(projects, "projects not fetched");
 
   const manager = account.$getSubscriptionManager();
-  const subscription = await manager.getActiveSubscription();
+  const [subscription, closedAccount] = await Promise.all([
+    manager.getActiveSubscription(),
+    getClosedAccountRecord({ account, reason: args.reason }),
+  ]);
 
   const { stripeSubscriptionId } = await transaction(async (trx) => {
+    await ClosedAccount.query(trx).insert(closedAccount);
+
     await Promise.all([
       // Remove all projects
       ...projects.map(async (project) => {
@@ -191,8 +224,6 @@ export async function deleteAccount(args: {
           .withGraphFetched("[owners,account]");
 
         for (const team of teams) {
-          invariant(team.owners, "team.owners is undefined");
-          invariant(team.account, "team.account is undefined");
           const singleOwner = team.owners.length === 1 ? team.owners[0] : null;
           if (singleOwner && singleOwner.id === userId) {
             throw badUserInput(
@@ -290,5 +321,28 @@ export async function deleteAccount(args: {
   // Cancel the stripe subscription if it exists
   if (stripeSubscriptionId) {
     await cancelStripeSubscription(stripeSubscriptionId);
+  }
+}
+
+/**
+ * Throw when `auth` is a member kept out of the team `account` by its required
+ * sign-in method, naming the method and the team. For entry points that found
+ * nothing to show, so the member is prompted to sign in instead of being told
+ * it does not exist. The team is not always the one the page shows.
+ */
+export async function assertTeamAuthMethodSatisfied(
+  account: Account,
+  auth: AuthViewer | null,
+): Promise<void> {
+  if (!account.teamId || !auth) {
+    return;
+  }
+  const access = await Team.getAccess(account.teamId, auth);
+  if (access.type === "auth_method_required") {
+    const { requirement, requiredCode } = TEAM_AUTH_METHODS[access.authMethod];
+    throw forbidden(
+      `This team requires sign-in with ${requirement}. Sign in with it to access the team.`,
+      { argosErrorCode: requiredCode, accountSlug: account.slug },
+    );
   }
 }

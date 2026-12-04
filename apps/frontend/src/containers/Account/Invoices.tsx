@@ -29,6 +29,7 @@ const InvoicesQuery = graphql(`
           number
           date
           total
+          taxAmount
           currency
           status
           refundedAmount
@@ -258,7 +259,7 @@ function UpcomingInvoiceRow(props: { accountSlug: string }) {
       }
       subtitle={
         <>
-          {formatDate(new Date(upcomingInvoice.periodStart), "monthDay")} –{" "}
+          {formatDate(new Date(upcomingInvoice.periodStart), "monthDay")} to{" "}
           {formatDate(new Date(upcomingInvoice.periodEnd), "date")}
         </>
       }
@@ -270,7 +271,15 @@ function UpcomingInvoiceRow(props: { accountSlug: string }) {
           </span>
         </Tooltip>
       }
-      amount={formatCurrency(upcomingInvoice.total, currency)}
+      amount={
+        <>
+          {formatCurrency(upcomingInvoice.total, currency)}
+          <TaxIncludedNote
+            taxAmount={upcomingInvoice.taxAmount}
+            currency={currency}
+          />
+        </>
+      }
     >
       {lines.length > 0 ? (
         <Details className="mt-3 text-sm">
@@ -298,6 +307,21 @@ function UpcomingInvoiceRow(props: { accountSlug: string }) {
         </Details>
       ) : null}
     </InvoiceRowLayout>
+  );
+}
+
+function AmountNote(props: { children: React.ReactNode }) {
+  return <div className="text-low text-xs font-normal">{props.children}</div>;
+}
+
+function TaxIncludedNote(props: { taxAmount: number; currency: string }) {
+  if (props.taxAmount <= 0) {
+    return null;
+  }
+  return (
+    <AmountNote>
+      incl. {formatCurrency(props.taxAmount, props.currency)} tax
+    </AmountNote>
   );
 }
 
@@ -334,18 +358,26 @@ const INVOICE_STATUS_PROPS: Record<
   [InvoiceStatus.Uncollectible]: { label: "Uncollectible", color: "danger" },
 };
 
+export function isPartiallyRefunded(
+  invoice: Pick<Invoice, "total" | "refundedAmount">,
+): boolean {
+  return invoice.refundedAmount > 0 && invoice.refundedAmount < invoice.total;
+}
+
 /**
  * Stripe keeps a refunded invoice `paid`, so the refund is read off the amount
  * given back rather than off the status.
  */
-function getInvoiceStatusProps(invoice: Invoice): {
+export function getInvoiceStatusProps(
+  invoice: Pick<Invoice, "status" | "total" | "refundedAmount">,
+): {
   label: string;
   color: ChipColor;
 } {
   if (invoice.status === InvoiceStatus.Paid && invoice.refundedAmount > 0) {
-    return invoice.refundedAmount >= invoice.total
-      ? { label: "Refunded", color: "neutral" }
-      : { label: "Partially refunded", color: "neutral" };
+    return isPartiallyRefunded(invoice)
+      ? { label: "Partially refunded", color: "neutral" }
+      : { label: "Refunded", color: "neutral" };
   }
   return INVOICE_STATUS_PROPS[invoice.status];
 }
@@ -353,8 +385,6 @@ function getInvoiceStatusProps(invoice: Invoice): {
 function InvoiceRow(props: { invoice: Invoice }) {
   const { invoice } = props;
   const status = getInvoiceStatusProps(invoice);
-  const isPartiallyRefunded =
-    invoice.refundedAmount > 0 && invoice.refundedAmount < invoice.total;
   const date = new Date(invoice.date);
 
   return (
@@ -374,11 +404,15 @@ function InvoiceRow(props: { invoice: Invoice }) {
       amount={
         <>
           {formatCurrency(invoice.total, invoice.currency)}
-          {isPartiallyRefunded ? (
-            <div className="text-low text-xs font-normal">
+          <TaxIncludedNote
+            taxAmount={invoice.taxAmount}
+            currency={invoice.currency}
+          />
+          {isPartiallyRefunded(invoice) ? (
+            <AmountNote>
               {formatCurrency(invoice.refundedAmount, invoice.currency)}{" "}
               refunded
-            </div>
+            </AmountNote>
           ) : null}
         </>
       }

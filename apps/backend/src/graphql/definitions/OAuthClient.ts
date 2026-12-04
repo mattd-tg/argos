@@ -1,5 +1,6 @@
 import gqlTag from "graphql-tag";
 
+import { getAuthMethodForTeam } from "@/auth/payload";
 import { OAuthGrant, OAuthGrantAccount } from "@/database/models";
 import { transaction } from "@/database/transaction";
 import { createAuthorizationCode } from "@/oauth/authorization-code";
@@ -142,10 +143,11 @@ export const resolvers: IResolvers = {
   },
   Mutation: {
     authorizeOAuthConsent: async (_root, args, ctx) => {
-      if (!ctx.auth) {
+      const { auth } = ctx;
+      if (!auth) {
         throw forbidden();
       }
-      const userId = ctx.auth.user.id;
+      const userId = auth.user.id;
       const {
         clientId,
         redirectUri,
@@ -180,12 +182,10 @@ export const resolvers: IResolvers = {
       if (requestedScopes.length === 0) {
         throw badUserInput("At least one scope is required");
       }
-      if (client.scope) {
-        const allowed = new Set(parseScopeString(client.scope));
-        if (!requestedScopes.every((scope) => allowed.has(scope))) {
-          throw badUserInput("Requested scope is not allowed for this client");
-        }
-      }
+      // The `scope` a client registered with is not enforced. Registration is
+      // anonymous, so it bounds nothing (any client can register again with
+      // every scope), and MCP clients register with the `scopes_supported` of
+      // that day, then request the current list once Argos adds a scope.
 
       // RFC 8707: only issue tokens for resources we actually serve.
       if (resource && !isKnownResource(resource)) {
@@ -217,6 +217,7 @@ export const resolvers: IResolvers = {
           accessibleAccounts.map((account) => ({
             oauthGrantId: saved.id,
             accountId: account.id,
+            authMethod: getAuthMethodForTeam(auth, account.teamId),
           })),
         );
         return saved;

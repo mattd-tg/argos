@@ -29,6 +29,8 @@ export function getBuildNotificationTypeFromBuildStatus(
       return "progress";
     case "no-changes":
       return "no-diff-detected";
+    case "aborted":
+      return "aborted";
     default:
       return null;
   }
@@ -198,6 +200,13 @@ export function getNotificationStates(args: {
         origin: { status: "completed", conclusion: "failure" },
       };
     }
+    case "aborted": {
+      return {
+        github: "error",
+        gitlab: "canceled",
+        origin: { status: "completed", conclusion: "failure" },
+      };
+    }
     default: {
       assertNever(
         buildNotificationType,
@@ -240,28 +249,45 @@ function getNotificationDescription(input: {
         return "Everything's good!";
       }
       if (isAutoApproved) {
-        return `Auto-approved, no changes found — ${statsMessage}`;
+        return `Auto-approved, no changes found (${statsMessage})`;
       }
-      return `${statsMessage} — no changes found`;
+      return `${statsMessage}, no changes found`;
     }
     case "diff-detected": {
       const statsMessage = getBuildStatsMessage(build);
       if (isAutoApproved) {
         return `${statsMessage}, automatically approved`;
       }
-      return `${statsMessage} — waiting for your decision`;
+      return `${statsMessage}, waiting for your decision`;
     }
     case "diff-accepted": {
       const statsMessage = getBuildStatsMessage(build);
-      return `${statsMessage} — approved`;
+      return `${statsMessage}, approved`;
     }
     case "diff-rejected": {
       const statsMessage = getBuildStatsMessage(build);
-      return `${statsMessage} — rejected`;
+      return `${statsMessage}, rejected`;
     }
+    case "aborted":
+      return getAbortedDescription(build.abortReason);
     default: {
       assertNever(buildNotificationType);
     }
+  }
+}
+
+function getAbortedDescription(reason: Build["abortReason"]): string {
+  switch (reason) {
+    case "no-plan":
+      return "Build aborted: subscribe to a Pro plan to use Team features";
+    case "out-of-capacity":
+      return "Build aborted: no screenshots left on your plan";
+    case "spend-limit":
+      return "Build aborted: spend limit reached";
+    case null:
+      return "Build aborted";
+    default:
+      return assertNever(reason);
   }
 }
 
@@ -273,9 +299,7 @@ export async function getNotificationPayload(args: {
   build: Build;
 }): Promise<NotificationPayload> {
   const { buildNotification, build } = args;
-  await build.$fetchGraph("project", { skipFetched: true });
-  const { project } = build;
-  invariant(project, "Project not found", UnretryableError);
+  const { project } = await build.$fetchGraph("project", { skipFetched: true });
   const description = getNotificationDescription({
     buildNotificationType: buildNotification.type,
     build: build,

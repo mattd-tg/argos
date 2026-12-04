@@ -7,6 +7,7 @@ import {
 import express from "express";
 import request from "supertest";
 import { test as base, describe, expect, vi } from "vitest";
+import { z } from "zod";
 
 import {
   Account,
@@ -41,7 +42,11 @@ const ACCEPT = "application/json, text/event-stream";
 
 type RpcResponse = {
   result?: {
-    tools?: { name: string }[];
+    tools?: {
+      name: string;
+      inputSchema: { properties?: Record<string, { type?: unknown }> };
+      annotations?: { title?: string };
+    }[];
     content?: { type: string; text: string }[];
     structuredContent?: Record<string, unknown>;
     isError?: boolean;
@@ -164,6 +169,9 @@ const test = base.extend<{
     const project = await factory.Project.create({
       accountId: userAccount.id,
       name: "awesome-project",
+    });
+    await factory.createProjectToken({
+      projects: [project],
       token: "the-awesome-token",
     });
     await use(project);
@@ -292,6 +300,24 @@ describe("MCP server", () => {
     expect(names).not.toContain("createBuild");
   });
 
+  test("gives every tool an annotations title and every argument a type", async ({
+    patToken,
+  }) => {
+    // The Claude connectors directory flags a tool without either.
+    const res = await rpc(patToken, "tools/list");
+    const tools = (res.body as RpcResponse).result!.tools!;
+    expect(
+      tools.filter((tool) => !tool.annotations?.title).map((tool) => tool.name),
+    ).toEqual([]);
+    expect(
+      tools.flatMap((tool) =>
+        Object.entries(tool.inputSchema.properties ?? {})
+          .filter(([, property]) => property.type === undefined)
+          .map(([key]) => `${tool.name}.${key}`),
+      ),
+    ).toEqual([]);
+  });
+
   test("calls getMe with a PAT", async ({ patToken, userAccount }) => {
     const res = await rpc(patToken, "tools/call", {
       name: "getMe",
@@ -333,6 +359,28 @@ describe("MCP server", () => {
     expect(body.result!.structuredContent).toMatchObject({
       results: [],
       pageInfo: { total: 0, page: 1, perPage: 10 },
+    });
+  });
+
+  test("forwards arguments that the API schema transforms (getAccountAnalytics)", async ({
+    patToken,
+  }) => {
+    const res = await rpc(patToken, "tools/call", {
+      name: "getAccountAnalytics",
+      arguments: {
+        accountSlug: "jane-doe",
+        from: "2026-11-06T10:04:39.000+00:00",
+        to: "2026-11-13T10:04:39Z",
+        groupBy: "day",
+        projectNames: "awesome-project",
+      },
+    });
+    expect(res.status).toBe(200);
+    const body = res.body as RpcResponse;
+    expect(body.result!.isError).toBeUndefined();
+    expect(body.result!.structuredContent).toMatchObject({
+      screenshots: { all: { total: 0 } },
+      builds: { all: { total: 0 } },
     });
   });
 
@@ -549,6 +597,92 @@ describe.for([
         .body;
       expect(client.getServerVersion()).toEqual(card.serverInfo);
       expect(client.getServerCapabilities()).toEqual(card.capabilities);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("lists and polls the project events", async ({
+    mcpUrl,
+    patToken,
+    project,
+  }) => {
+    const client = await connectClient(mcpUrl, patToken, options);
+    try {
+      const list = await client.request(
+        { method: "events/list", params: {} },
+        z.object({
+          events: z.array(
+            z.object({
+              name: z.string(),
+              delivery: z.array(z.string()),
+              inputSchema: z.object({ type: z.literal("object") }).loose(),
+              payloadSchema: z.object({ type: z.literal("object") }).loose(),
+            }),
+          ),
+        }),
+      );
+      expect(list.events.map((event) => event.name)).toEqual([
+        "build.completed",
+        "build.reviewed",
+        "deployment.created",
+        "deployment.ready",
+      ]);
+      expect(
+        list.events.every((event) => event.delivery.join() === "poll"),
+      ).toBe(true);
+
+      const PollResultSchema = z.object({
+        events: z.array(z.object({ eventId: z.string() }).loose()),
+        cursor: z.string(),
+        truncated: z.boolean(),
+        hasMore: z.boolean(),
+        nextPollMs: z.number(),
+      });
+      const poll = ({
+        name = "build.completed",
+        project = "awesome-project",
+        cursor,
+      }: {
+        name?: string;
+        project?: string;
+        cursor: string | null;
+      }) =>
+        client.request(
+          {
+            method: "events/poll",
+            params: {
+              name,
+              arguments: { owner: "jane-doe", project },
+              cursor,
+            },
+          },
+          PollResultSchema,
+        );
+
+      const start = await poll({ cursor: null });
+      expect(start.events).toEqual([]);
+
+      const event = await factory.ProjectEvent.create({
+        projectId: project.id,
+      });
+      const next = await poll({ cursor: start.cursor });
+      expect(next.events).toEqual([
+        {
+          eventId: event.id,
+          name: "build.completed",
+          timestamp: new Date(event.createdAt).toISOString(),
+          data: { build: { id: "1" } },
+        },
+      ]);
+      expect(next.nextPollMs).toBeGreaterThan(0);
+
+      await expect(
+        poll({ name: "build.deleted", cursor: null }),
+      ).rejects.toMatchObject({ code: -32023 });
+      await expect(
+        poll({ project: "unknown", cursor: null }),
+      ).rejects.toMatchObject({ code: -32023 });
     } finally {
       await client.close();
     }

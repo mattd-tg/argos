@@ -1,4 +1,4 @@
-import { invariant } from "@argos/util/invariant";
+import { DiffConfigSchema } from "@argos/schemas/diff";
 import { z } from "zod";
 
 import { GithubRepository, type Project } from "@/database/models";
@@ -7,7 +7,16 @@ import { ORIGIN_CONTENTS_READ_SCOPE } from "@/origin/url";
 export const AccountSlug = z.string().min(1);
 export const ProjectName = z.string().min(1);
 
-const AccountSchema = z
+/**
+ * The project a project token acts on, for the endpoints not addressed by
+ * project. See `resolveAuthProject`.
+ */
+export const TokenProjectPath = z.string().min(1).nullish().meta({
+  description:
+    "Project to act on, as `owner/project`. Required when the project token is linked to several projects, ignored when it is linked to only one.",
+});
+
+export const AccountSchema = z
   .object({
     id: z.string(),
     slug: AccountSlug,
@@ -102,11 +111,20 @@ export const ProjectSchema = z
         "Whether builds from forked pull requests can be uploaded without a token.",
     }),
     deploymentEnabled: z.boolean().meta({
-      description: "Whether deployments are served for this project.",
+      description:
+        "Whether Argos serves the deployments it hosts for this project. Deployments hosted elsewhere are not affected.",
+    }),
+    githubDeploymentEnabled: z.boolean().meta({
+      description:
+        "Whether Argos reports deployments to the linked GitHub repository as GitHub deployments.",
     }),
     deploymentAuth: DeploymentAuth,
     defaultUserLevel: ProjectUserLevel.nullable(),
     ignoreConfig: IgnoreConfigSchema,
+    diffConfig: DiffConfigSchema.meta({
+      description:
+        "How the project's screenshots are compared, unless the SDK sets it for a screenshot. `standard` by default.",
+    }),
   })
   .meta({
     description: "Project",
@@ -122,11 +140,10 @@ export const ProjectSchema = z
 export async function serializeProject(
   project: Project,
 ): Promise<z.infer<typeof ProjectSchema>> {
-  await project.$fetchGraph(
-    "[account,githubRepository.repoInstallations.installation,gitlabProject,originRepository.installation]",
-  );
-
-  invariant(project.account, "account is not fetched");
+  const { account, githubRepository, originRepository } =
+    await project.$fetchGraph(
+      "[account,githubRepository.repoInstallations.installation,gitlabProject,originRepository.installation]",
+    );
 
   const [
     defaultBaseBranch,
@@ -140,27 +157,25 @@ export async function serializeProject(
     project.$checkIsPublic(),
   ]);
 
-  const installation = project.githubRepository
-    ? GithubRepository.pickBestInstallation(project.githubRepository)
+  const installation = githubRepository
+    ? GithubRepository.pickBestInstallation(githubRepository)
     : null;
 
   // We have remote content access if the GitHub installation is the main app,
   // or if the Origin installation was granted the contents scope.
-  const hasRemoteContentAccess = project.originRepository
+  const hasRemoteContentAccess = originRepository
     ? Boolean(
-        project.originRepository.installation &&
-        !project.originRepository.installation.deleted &&
-        project.originRepository.installation.hasScope(
-          ORIGIN_CONTENTS_READ_SCOPE,
-        ),
+        originRepository.installation &&
+        !originRepository.installation.deleted &&
+        originRepository.installation.hasScope(ORIGIN_CONTENTS_READ_SCOPE),
       )
     : installation?.app === "main";
 
   return {
     id: project.id,
     account: {
-      id: project.account.id,
-      slug: project.account.slug,
+      id: account.id,
+      slug: account.slug,
     },
     name: project.name,
     defaultBaseBranch,
@@ -175,8 +190,10 @@ export async function serializeProject(
     githubActionsOidcEnabled: project.githubActionsOidcEnabled,
     tokenlessAuthEnabled: project.tokenlessAuthEnabled,
     deploymentEnabled: project.deploymentEnabled,
+    githubDeploymentEnabled: project.githubDeploymentEnabled,
     deploymentAuth: project.deploymentAuth,
     defaultUserLevel: project.defaultUserLevel,
     ignoreConfig: project.$getIgnoreConfig(),
+    diffConfig: project.$getDiffConfig(),
   };
 }

@@ -5,6 +5,7 @@ import DataLoader from "dataloader";
 import { memoize } from "lodash-es";
 import type { ModelClass } from "objection";
 
+import type { AuthViewer } from "@/auth/payload";
 import { getPresences, type UserPresence } from "@/auth/presence";
 import {
   filterVisibleComments,
@@ -26,6 +27,7 @@ import {
   CommentMention,
   CommentNotificationSubscription,
   CommentReaction,
+  Commit,
   Deployment,
   DeploymentAlias,
   DiscordWebhook,
@@ -36,6 +38,7 @@ import {
   GithubPullRequest,
   GithubRepository,
   GitlabProject,
+  OAuthClient,
   OriginInstallation,
   OriginPullRequest,
   OriginRepository,
@@ -48,17 +51,23 @@ import {
   Plan,
   Project,
   ProjectDomain,
+  ProjectEvent,
   Screenshot,
   ScreenshotBucket,
   ScreenshotDiff,
   SlackInstallation,
-  StaffTeamContact,
+  TeamOutreach,
+  type TeamOutreachType,
   Subscription,
   Team,
   TeamUser,
   Test,
   User,
+  UserEmail,
+  UserSession,
+  WebhookDelivery,
 } from "@/database/models";
+import type { AccountPermission } from "@/database/models/Account";
 import type { ProjectPermission } from "@/database/models/Project";
 import {
   getAccountBillings,
@@ -66,6 +75,7 @@ import {
   type AccountBilling,
   type AccountStorybookTotals,
 } from "@/database/services/period-usage";
+import { getProjectsByTokenId } from "@/database/services/project-token";
 import {
   getSubscriptionRevenues,
   type SubscriptionRevenue,
@@ -81,12 +91,19 @@ import {
   getAppOctokit,
   GhApiInstallation,
 } from "@/github";
+import type { GithubNoreplyUser } from "@/github/noreply-email";
 import { getMediaPairKey, getOppositeMediaState } from "@/media/pair";
 import { MAX_PULL_REQUEST_MEDIAS, queryProjectMedia } from "@/media/query";
 import { getLatestMediaVersions } from "@/media/version";
 import { getTestAllMetrics } from "@/metrics/test";
+import { getProjectMemberIds } from "@/project/members";
+import {
+  getProjectsByWebhookId,
+  WEBHOOK_DELIVERY_LIST_COLUMNS,
+} from "@/webhook/manage";
 
 import { ISignupSource, ITestStatus } from "./__generated__/resolver-types";
+import { getVisibleProjectIds } from "./services/project";
 
 function createModelLoader<TModelClass extends ModelClass<Model>>(
   Model: TModelClass,
@@ -182,6 +199,13 @@ function createLatestProjectBuildLoader() {
   });
 }
 
+/**
+ * Turning deployments off on a project stops Argos serving the ones it hosts,
+ * so their URLs lead nowhere. A deployment hosted elsewhere stays reachable.
+ * Expects `projects` joined on the deployment's project.
+ */
+const REACHABLE_DEPLOYMENT_SQL = `("deployments"."externalUrl" is not null or "projects"."deploymentEnabled")`;
+
 function createLatestProductionDeploymentByProjectLoader() {
   return new DataLoader<string, Deployment | null>(async (projectIds) => {
     const valuesSql = projectIds.map(() => "(?::bigint)").join(", ");
@@ -196,10 +220,12 @@ function createLatestProductionDeploymentByProjectLoader() {
       .joinRaw(
         `
           join lateral (
-            select *
+            select "deployments".*
             from "deployments"
+            join "projects" on "projects"."id" = "deployments"."projectId"
             where "deployments"."projectId" = t."projectId"
               and "deployments"."environment" = 'production'
+              and ${REACHABLE_DEPLOYMENT_SQL}
             order by "deployments"."createdAt" desc, "deployments"."id" desc
             limit 1
           ) as deployments on true
@@ -274,10 +300,12 @@ function createLatestDeploymentByProjectAndCommitLoader() {
         .joinRaw(
           `
             join lateral (
-              select *
+              select "deployments".*
               from "deployments"
+              join "projects" on "projects"."id" = "deployments"."projectId"
               where "deployments"."projectId" = lookup."projectId"
                 and "deployments"."commitSha" = any(lookup."commitShas")
+                and ${REACHABLE_DEPLOYMENT_SQL}
               order by "deployments"."createdAt" desc, "deployments"."id" desc
               limit 1
             ) as deployments on true
@@ -406,6 +434,118 @@ function createLatestBuildByProjectAndCommitLoader() {
     {
       cacheKeyFn: (key) => `${key.projectId}:${key.commitSha}`,
     },
+  );
+}
+
+function createCommitByProjectAndShaLoader() {
+  return new DataLoader<
+    { projectId: string; sha: string },
+    Commit | null,
+    string
+  >(
+    async (keys) => {
+      const commits = await Commit.query().whereIn(
+        ["projectId", "sha"],
+        keys.map((key) => [key.projectId, key.sha]),
+      );
+      const commitsByKey = new Map(
+        commits.map((commit) => [`${commit.projectId}:${commit.sha}`, commit]),
+      );
+      return keys.map(
+        (key) => commitsByKey.get(`${key.projectId}:${key.sha}`) ?? null,
+      );
+    },
+    { cacheKeyFn: (key) => `${key.projectId}:${key.sha}` },
+  );
+}
+
+/**
+ * The user holding a verified email. Emails are matched as given and in lower
+ * case, which the primary key on `user_emails.email` serves.
+ */
+function createUserIdByVerifiedEmailLoader() {
+  return new DataLoader<string, string | null>(async (emails) => {
+    const candidates = [
+      ...new Set(emails.flatMap((email) => [email, email.toLowerCase()])),
+    ];
+    const userEmails = await UserEmail.query()
+      .select("email", "userId")
+      .whereIn("email", candidates)
+      .where("verified", true);
+    const userIdsByEmail = new Map(
+      userEmails.map((userEmail) => [userEmail.email, userEmail.userId]),
+    );
+    return emails.map(
+      (email) =>
+        userIdsByEmail.get(email) ??
+        userIdsByEmail.get(email.toLowerCase()) ??
+        null,
+    );
+  });
+}
+
+/**
+ * The user whose Argos account is linked to a GitHub user, found by id, or by
+ * login (as given and in lower case) when only the login is known.
+ */
+function createUserIdByGithubUserLoader() {
+  return new DataLoader<GithubNoreplyUser, string | null, string>(
+    async (githubUsers) => {
+      const githubIds = githubUsers.flatMap((githubUser) =>
+        githubUser.githubId === null ? [] : [githubUser.githubId],
+      );
+      const logins = [
+        ...new Set(
+          githubUsers.flatMap((githubUser) =>
+            githubUser.githubId === null
+              ? [githubUser.login, githubUser.login.toLowerCase()]
+              : [],
+          ),
+        ),
+      ];
+      const githubAccounts = await GithubAccount.query()
+        .select("id", "githubId", "login")
+        .where((query) =>
+          query.whereIn("githubId", githubIds).orWhereIn("login", logins),
+        );
+      const accounts = await Account.query()
+        .select("githubAccountId", "userId")
+        .whereIn(
+          "githubAccountId",
+          githubAccounts.map((githubAccount) => githubAccount.id),
+        )
+        .whereNotNull("userId");
+      return githubUsers.map((githubUser) => {
+        const githubAccount = githubAccounts.find((githubAccount) =>
+          githubUser.githubId === null
+            ? githubAccount.login.toLowerCase() ===
+              githubUser.login.toLowerCase()
+            : githubAccount.githubId === githubUser.githubId,
+        );
+        const account = githubAccount
+          ? accounts.find(
+              (account) => account.githubAccountId === githubAccount.id,
+            )
+          : null;
+        return account?.userId ?? null;
+      });
+    },
+    {
+      cacheKeyFn: (githubUser) =>
+        `${githubUser.githubId ?? ""}:${githubUser.login.toLowerCase()}`,
+    },
+  );
+}
+
+function createProjectMemberIdsLoader() {
+  return new DataLoader<Project, Set<string>, string>(
+    async (projects) =>
+      Promise.all(
+        projects.map(
+          async (project) => new Set(await getProjectMemberIds(project)),
+        ),
+      ),
+    { cacheKeyFn: (project) => project.id },
   );
 }
 
@@ -584,6 +724,103 @@ function createDiscordWebhooksByAccountIdLoader() {
   });
 }
 
+function createWebhookProjectsLoader() {
+  return new DataLoader<string, Project[]>(async (webhookIds) => {
+    const projectsByWebhookId = await getProjectsByWebhookId(webhookIds);
+    return webhookIds.map(
+      (webhookId) => projectsByWebhookId.get(webhookId) ?? [],
+    );
+  });
+}
+
+/**
+ * The latest delivery of each webhook: one index probe per webhook, where
+ * `DISTINCT ON` would read every delivery kept.
+ */
+function createWebhookLastDeliveryLoader() {
+  return new DataLoader<string, WebhookDelivery | null>(async (webhookIds) => {
+    const deliveries = await WebhookDelivery.query()
+      .select("last.*")
+      .from(
+        knex.raw(
+          `unnest(?::bigint[]) as webhook(id) cross join lateral (
+            select ${WEBHOOK_DELIVERY_LIST_COLUMNS.map((column) => `"${column}"`).join(", ")}
+            from webhook_deliveries
+            where "webhookId" = webhook.id
+            order by id desc
+            limit 1
+          ) as last`,
+          [`{${webhookIds.join(",")}}`],
+        ),
+      );
+    return webhookIds.map(
+      (webhookId) =>
+        deliveries.find((delivery) => delivery.webhookId === webhookId) ?? null,
+    );
+  });
+}
+
+function createProjectTokenProjectsLoader() {
+  return new DataLoader<string, Project[]>(async (tokenIds) => {
+    const projectsByTokenId = await getProjectsByTokenId(tokenIds);
+    return tokenIds.map((tokenId) => projectsByTokenId.get(tokenId) ?? []);
+  });
+}
+
+/**
+ * The projects of an account a viewer can see, once per request: a list of
+ * project tokens asks it for each token, always about the same account.
+ */
+function createVisibleProjectIdsLoader() {
+  return new DataLoader<
+    { account: Account; auth: AuthViewer },
+    Set<string>,
+    string
+  >(
+    async (inputs) =>
+      Promise.all(
+        inputs.map(async (input) => new Set(await getVisibleProjectIds(input))),
+      ),
+    { cacheKeyFn: (input) => `${input.account.id}:${input.auth.user.id}` },
+  );
+}
+
+/**
+ * A viewer's permissions on an account, once per request. The calls are still
+ * made one by one: the check reads an `Account` instance rather than an id.
+ */
+function createAccountPermissionsLoader() {
+  return new DataLoader<
+    { account: Account; auth: AuthViewer },
+    AccountPermission[],
+    string
+  >(
+    async (inputs) =>
+      Promise.all(
+        inputs.map((input) => input.account.$getPermissions(input.auth)),
+      ),
+    { cacheKeyFn: (input) => `${input.account.id}:${input.auth.user.id}` },
+  );
+}
+
+/**
+ * A viewer's permissions on a project, once per request. The calls are still
+ * made one by one: the check reads a `Project` instance rather than an id.
+ */
+function createProjectPermissionsLoader() {
+  return new DataLoader<
+    { project: Project; auth: AuthViewer },
+    ProjectPermission[],
+    string
+  >(
+    async (inputs) =>
+      Promise.all(
+        inputs.map((input) => input.project.$getPermissions(input.auth)),
+      ),
+    { cacheKeyFn: (input) => `${input.project.id}:${input.auth.user.id}` },
+  );
+}
+
 function createAutomationRunActionRunsLoader() {
   return new DataLoader<string, AutomationActionRun[]>(async (ids) => {
     const runs = await AutomationActionRun.query().whereIn(
@@ -760,10 +997,22 @@ function createAccountLast30DaysScreenshotsByAccountIdLoader() {
 
 function createAccountLastBuildDateByAccountIdLoader() {
   return new DataLoader<string, Date | null>(async (accountIds) => {
-    const rows = await Build.query()
-      .join("projects", "projects.id", "builds.projectId")
+    // One index probe per project for its newest build. A plain
+    // `max("createdAt")` grouped by account reads every build the account
+    // ever made: hundreds of megabytes for the biggest teams, which the staff
+    // Enterprise page lists all at once.
+    const rows = await knex
       .select("projects.accountId")
-      .select(knex.raw(`max(builds."createdAt") as "lastBuildDate"`))
+      .max({ lastBuildDate: "last.createdAt" })
+      .from("projects")
+      .joinRaw(
+        `cross join lateral (
+          select "createdAt" from builds
+          where builds."projectId" = projects.id
+          order by "createdAt" desc
+          limit 1
+        ) as last`,
+      )
       .whereIn("projects.accountId", accountIds as string[])
       .groupBy("projects.accountId");
 
@@ -965,17 +1214,62 @@ function createTeamOwnersByTeamIdLoader() {
   });
 }
 
-function createStaffTeamContactByTeamIdLoader() {
-  return new DataLoader<string, StaffTeamContact | null>(async (teamIds) => {
-    const contacts = await StaffTeamContact.query().whereIn(
-      "teamId",
-      teamIds as string[],
+function createTrialOutreachByTeamIdLoader() {
+  return new DataLoader<string, TeamOutreach | null>(async (teamIds) => {
+    const actions = await TeamOutreach.query()
+      .where("type", "trial")
+      .whereIn("teamId", teamIds as string[]);
+    const actionByTeamId = new Map(
+      actions.map((action) => [action.teamId, action]),
     );
-    const contactByTeamId = new Map(
-      contacts.map((contact) => [contact.teamId, contact]),
-    );
-    return teamIds.map((teamId) => contactByTeamId.get(String(teamId)) ?? null);
+    return teamIds.map((teamId) => actionByTeamId.get(String(teamId)) ?? null);
   });
+}
+
+/**
+ * The latest email of a type on each subscription, or null when there is
+ * none.
+ */
+function createLatestOutreachBySubscriptionIdLoader(type: TeamOutreachType) {
+  return new DataLoader<string, TeamOutreach | null>(
+    async (subscriptionIds) => {
+      const actions = await TeamOutreach.query()
+        .where("type", type)
+        .whereIn("subscriptionId", subscriptionIds as string[])
+        .orderBy("createdAt", "desc")
+        .orderBy("id", "desc");
+      const latestBySubscriptionId = new Map<string, TeamOutreach>();
+      for (const action of actions) {
+        if (
+          action.subscriptionId &&
+          !latestBySubscriptionId.has(action.subscriptionId)
+        ) {
+          latestBySubscriptionId.set(action.subscriptionId, action);
+        }
+      }
+      return subscriptionIds.map(
+        (subscriptionId) =>
+          latestBySubscriptionId.get(String(subscriptionId)) ?? null,
+      );
+    },
+  );
+}
+
+function createCancellationOutreachBySubscriptionIdLoader() {
+  return new DataLoader<string, TeamOutreach | null>(
+    async (subscriptionIds) => {
+      const actions = await TeamOutreach.query()
+        .where("type", "cancellation")
+        .whereIn("subscriptionId", subscriptionIds as string[]);
+      const actionBySubscriptionId = new Map(
+        actions.map((action) => [action.subscriptionId, action]),
+      );
+      return subscriptionIds.map(
+        (subscriptionId) =>
+          actionBySubscriptionId.get(String(subscriptionId)) ?? null,
+      );
+    },
+  );
 }
 
 function createSubscriptionRevenueLoader() {
@@ -1255,18 +1549,20 @@ function createMediaVersionsLoader() {
  */
 function createProjectMembershipPermissionsLoader() {
   return new DataLoader<
-    { project: Project; user: User | null },
+    { project: Project; auth: AuthViewer | null },
     ProjectPermission[],
     string
   >(
     async (inputs) =>
       Promise.all(
         inputs.map((input) =>
-          Project.getMembershipPermissions(input.project, input.user),
+          Project.getMembershipPermissions(input.project, input.auth),
         ),
       ),
     {
-      cacheKeyFn: (input) => `${input.project.id}:${input.user?.id ?? ""}`,
+      // The loaders live for one request, so one viewer: the user id is
+      // enough to key on.
+      cacheKeyFn: (input) => `${input.project.id}:${input.auth?.user.id ?? ""}`,
     },
   );
 }
@@ -1998,6 +2294,32 @@ async function loadLatestCompareScreenshots(
   return results;
 }
 
+/**
+ * When each user last used the web app, read off their sessions.
+ *
+ * Revoked and expired sessions count too: signing out revokes the session that
+ * holds the last activity. Unlike presence, which Redis forgets after a week,
+ * sessions are kept, though only since they were introduced in June 2026.
+ */
+function createUserLastSeenAtByUserIdLoader() {
+  return new DataLoader<string, Date | null>(async (userIds) => {
+    const rows = (await UserSession.query()
+      .select("userId")
+      .max("lastSeenAt as lastSeenAt")
+      .whereIn("userId", userIds as string[])
+      .groupBy("userId")) as unknown as Array<{
+      userId: string | number;
+      lastSeenAt: string;
+    }>;
+
+    const lastSeenAtByUserId = new Map(
+      rows.map((row) => [String(row.userId), new Date(row.lastSeenAt)]),
+    );
+
+    return userIds.map((userId) => lastSeenAtByUserId.get(userId) ?? null);
+  });
+}
+
 function createPresenceLoader() {
   return new DataLoader<string, UserPresence | null>(async (userIds) =>
     getPresences(userIds as string[]),
@@ -2050,13 +2372,25 @@ function createUsersShareTeamLoader() {
 export const createLoaders = () => ({
   Account: createModelLoader(Account),
   Presence: createPresenceLoader(),
+  UserLastSeenAtByUserId: createUserLastSeenAtByUserIdLoader(),
   UsersShareTeam: createUsersShareTeamLoader(),
   AccountFromRelation: createAccountFromRelationLoader(),
+  ProjectMemberIds: createProjectMemberIdsLoader(),
+  UserIdByGithubUser: createUserIdByGithubUserLoader(),
+  UserIdByVerifiedEmail: createUserIdByVerifiedEmailLoader(),
   ProjectTeamUserLevel: createProjectTeamUserLevelLoader(),
   AutomationRunActionRuns: createAutomationRunActionRunsLoader(),
+  ProjectTokenProjects: createProjectTokenProjectsLoader(),
+  WebhookProjects: createWebhookProjectsLoader(),
+  WebhookLastDelivery: createWebhookLastDeliveryLoader(),
+  VisibleProjectIds: createVisibleProjectIdsLoader(),
+  AccountPermissions: createAccountPermissionsLoader(),
+  ProjectPermissions: createProjectPermissionsLoader(),
   MsTeamsWebhooksByAccountId: createMsTeamsWebhooksByAccountIdLoader(),
   DiscordWebhooksByAccountId: createDiscordWebhooksByAccountIdLoader(),
   Build: createModelLoader(Build),
+  ProjectEvent: createModelLoader(ProjectEvent),
+  WebhookDelivery: createModelLoader(WebhookDelivery),
   BuildFromCompareScreenshotBucketId:
     createBuildFromCompareScreenshotBucketIdLoader(),
   BuildAggregatedStatus: createBuildAggregatedStatusLoader(),
@@ -2070,7 +2404,13 @@ export const createLoaders = () => ({
   AccountStorybookTotalsByAccountId:
     createAccountStorybookTotalsByAccountIdLoader(),
   TeamOwnersByTeamId: createTeamOwnersByTeamIdLoader(),
-  StaffTeamContactByTeamId: createStaffTeamContactByTeamIdLoader(),
+  TrialOutreachByTeamId: createTrialOutreachByTeamIdLoader(),
+  CancellationOutreachBySubscriptionId:
+    createCancellationOutreachBySubscriptionIdLoader(),
+  EnterpriseOfferBySubscriptionId:
+    createLatestOutreachBySubscriptionIdLoader("enterprise_offer"),
+  LastRenewalEmailBySubscriptionId:
+    createLatestOutreachBySubscriptionIdLoader("enterprise_renewal"),
   SubscriptionRevenue: createSubscriptionRevenueLoader(),
   AccountSubscriptionStatusByAccountId:
     createAccountSubscriptionStatusByAccountIdLoader(),
@@ -2106,6 +2446,7 @@ export const createLoaders = () => ({
   GithubRepositoryBestInstallation:
     createGithubRepositoryBestInstallationLoader(),
   GitlabProject: createModelLoader(GitlabProject),
+  OAuthClient: createModelLoader(OAuthClient),
   OriginInstallation: createModelLoader(OriginInstallation),
   OriginPullRequest: createModelLoader(OriginPullRequest),
   OriginRepository: createModelLoader(OriginRepository),
@@ -2113,6 +2454,7 @@ export const createLoaders = () => ({
   LatestChangeDiffLoader: createLatestChangeDiffLoader(),
   ChangeOccurrencesSinceLoader: createChangeOccurrencesSinceLoader(),
   LatestAutomationRun: createLatestAutomationRunLoader(),
+  CommitByProjectAndSha: createCommitByProjectAndShaLoader(),
   LatestDeploymentByProjectAndCommit:
     createLatestDeploymentByProjectAndCommitLoader(),
   LatestProductionDeploymentByProject:

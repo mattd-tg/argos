@@ -1,4 +1,3 @@
-import { invariant } from "@argos/util/invariant";
 import request from "supertest";
 import { test as base, beforeAll, describe, expect } from "vitest";
 import z from "zod";
@@ -22,8 +21,11 @@ const test = base.extend<{
       slug: "awesome-team",
     });
     const project = await factory.Project.create({
-      token: "the-awesome-token",
       accountId: account.id,
+    });
+    await factory.createProjectToken({
+      projects: [project],
+      token: "the-awesome-token",
     });
     await use(project);
   },
@@ -58,7 +60,7 @@ describe("finalizeBuilds", () => {
         .send({ parallelNonce: "123" })
         .expect((res) => {
           expect(res.body.error).toBe(
-            `Project not found in Argos. If the issue persists, verify your token. (token: "invalid-token").`,
+            "Project not found in Argos. If the issue persists, verify your token.",
           );
         })
         .expect(401);
@@ -83,6 +85,8 @@ describe("finalizeBuilds", () => {
               {
                 id: build.id,
                 number: 1,
+                name: "default",
+                type: null,
                 status: "no-changes",
                 url: "http://localhost:3000/awesome-team/awesome-project/builds/1",
                 notification: {
@@ -147,7 +151,6 @@ describe("finalizeBuilds", () => {
       const freshBuild = await build
         .$query()
         .withGraphFetched("compareScreenshotBucket");
-      invariant(freshBuild.compareScreenshotBucket);
       expect(freshBuild.compareScreenshotBucket.complete).toBe(true);
 
       expect(res.body).toEqual({
@@ -155,6 +158,8 @@ describe("finalizeBuilds", () => {
           {
             id: build.id,
             number: 1,
+            name: "default",
+            type: null,
             status: "no-changes",
             url: "http://localhost:3000/awesome-team/awesome-project/builds/1",
             notification: {

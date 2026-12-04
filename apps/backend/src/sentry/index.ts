@@ -1,8 +1,9 @@
 import * as Sentry from "@sentry/node";
 
 import config from "@/config";
-import { getOctokitErrorStatus } from "@/github/error";
-import { isHttp2GoAwayCode0Error } from "@/util/error";
+import logger from "@/logger";
+
+import { isExpectedError } from "./expected-error";
 
 const piiKeys = { deny: ["forwarded", "-ip", "remote-", "via", "-user"] };
 
@@ -25,17 +26,7 @@ export function setup() {
       // `sendDefaultPii` said, and never the variables.
       graphQL: { document: true, variables: false },
     },
-    // v11 gives `captureMessage` a synthetic stack trace, and Sentry groups on
-    // it: every "GraphQLWrongQuery" would collapse into a single issue.
-    attachStacktrace: false,
-    integrations: [
-      Sentry.pinoIntegration(),
-      // A middleware span only ends once the rest of the chain has returned,
-      // holding a `finish` listener on the response until then: every REST
-      // API request logged a MaxListenersExceededWarning.
-      // https://github.com/getsentry/sentry-javascript/issues/24853
-      Sentry.expressIntegration({ ignoreLayersType: ["middleware"] }),
-    ],
+    integrations: [Sentry.pinoIntegration()],
     tracesSampler(samplingContext) {
       const { attributes } = samplingContext;
 
@@ -74,39 +65,11 @@ export function setup() {
         return null;
       }
 
-      // Detect HTTP-like errors
-      if (
-        error instanceof Error &&
-        "statusCode" in error &&
-        typeof error.statusCode === "number"
-      ) {
-        // Keep 413 "Payload Too Large" at error level: we always want to be
-        // notified when a request body exceeds the configured limit.
-        if (error.statusCode === 413) {
-          event.level = "error";
-          return event;
-        }
-
-        // Set level to info for 4xx errors
-        if (error.statusCode >= 400 && error.statusCode < 500) {
-          event.level = "info";
-          return event;
-        }
+      if (isExpectedError(error)) {
+        logger.info({ error, transaction: event.transaction }, error.message);
+        return null;
       }
 
-      const octokitErrorStatus = getOctokitErrorStatus(error);
-
-      // 5xx from GitHub are set to info level
-      if (typeof octokitErrorStatus === "number" && octokitErrorStatus >= 500) {
-        event.level = "info";
-        return event;
-      }
-
-      // GitHub can return random "GOAWAY"
-      if (isHttp2GoAwayCode0Error(error)) {
-        event.level = "info";
-        return event;
-      }
       return event;
     },
   });

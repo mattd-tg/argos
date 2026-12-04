@@ -1,5 +1,5 @@
 import type { ErrorCode } from "@argos/error-types";
-import { AccountNameSchema } from "@argos/schemas/account";
+import { AccountNameSchema, TeamNameSchema } from "@argos/schemas/account";
 import { assertNever } from "@argos/util/assertNever";
 import { invariant } from "@argos/util/invariant";
 import { slugify } from "@argos/util/slug";
@@ -24,7 +24,8 @@ import { User } from "../models/User";
 import { transaction } from "../transaction";
 import { Model } from "../util/model";
 import { getPartialModelUpdate } from "../util/update";
-import { claimVerifiedEmail } from "./user-email";
+import { checkIsTeamDomainEmail } from "./team-domain";
+import { claimEmail } from "./user-email";
 
 const RESERVED_SLUGS = [
   "auth",
@@ -39,7 +40,6 @@ const RESERVED_SLUGS = [
   "account",
 ];
 
-type TeamUserAuthMethod = (typeof TeamUser.authMethods)[number];
 type AccountAuthResult = {
   account: Account;
   creation: boolean;
@@ -58,34 +58,88 @@ async function findUserByVerifiedEmail(email: string) {
 }
 
 /**
- * Get the user an email links to, or create one for it, with `accountData`.
- * The caller must have proven the email belongs to whoever it acts for.
+ * The user this team's SCIM created with the email, which it may hold
+ * unverified.
+ */
+async function findUserCreatedByTeamScim(args: {
+  email: string;
+  teamId: string;
+}) {
+  return User.query()
+    .withGraphFetched("account")
+    .whereExists(User.relatedQuery("emails").where("email", args.email))
+    .whereExists(
+      TeamScimUser.query()
+        .where("team_scim_users.teamId", args.teamId)
+        .where("team_scim_users.userCreated", true)
+        .whereColumn("team_scim_users.userId", "users.id"),
+    )
+    .first();
+}
+
+/**
+ * Whether the team's SCIM created the user and still provisions them as an
+ * active member. Leaving the team by any path drops that for good (see
+ * `deleteTeamMembership`), so the team's IdP then needs the same proof as any
+ * other team's to reach the account.
+ */
+async function checkIsScimProvisionedMember(args: {
+  teamId: string;
+  userId: string;
+}) {
+  const [scimUser, teamUser] = await Promise.all([
+    TeamScimUser.query().select("id").findOne({
+      teamId: args.teamId,
+      userId: args.userId,
+      userCreated: true,
+      active: true,
+    }),
+    TeamUser.query().select("id").findOne({
+      teamId: args.teamId,
+      userId: args.userId,
+    }),
+  ]);
+  return Boolean(scimUser && teamUser);
+}
+
+/**
+ * Get the user an email links to, or create one for it with `accountData`.
+ *
+ * The caller must have proven the email belongs to whoever it acts for, unless
+ * `assertedByTeamId` is the team whose IdP or SCIM client vouches for it. Then
+ * the user may also be the one this team's SCIM created with the email, held
+ * verified or not, and the caller decides whether the team may reach it. A team vouches only for its own verified domains: on any
+ * other, a user it creates holds the email unverified, so other teams' domain
+ * auto-join, invites and later logins do not trust it, and only this team's
+ * invites are accepted.
  */
 export async function getOrCreateUserByVerifiedEmail(
   email: string,
-  accountData?: PartialModelRow<Account>,
+  options?: {
+    assertedByTeamId?: string;
+    accountData?: PartialModelRow<Account>;
+  },
 ) {
-  const user = await findUserByVerifiedEmail(email);
+  const teamId = options?.assertedByTeamId;
+  const [verifiedHolder, scimCreatedHolder, emailVerified] = await Promise.all([
+    findUserByVerifiedEmail(email),
+    teamId ? findUserCreatedByTeamScim({ email, teamId }) : undefined,
+    teamId ? checkIsTeamDomainEmail({ email, teamId }) : true,
+  ]);
+  const user = verifiedHolder ?? scimCreatedHolder;
   if (user) {
-    invariant(user.account, "Account not fetched");
     return { user, account: user.account, creation: false };
   }
   const created = await createAccount({
     email,
     slug: getSlugFromEmail(email),
-    ...(accountData && { accountData }),
+    emailVerified,
+    accountData: options?.accountData,
   });
+  if (teamId && !emailVerified) {
+    await acceptAllInvitesForEmail({ email, userId: created.user.id, teamId });
+  }
   return { ...created, creation: true };
-}
-
-export async function markUserLastAuthMethod(args: {
-  userId: string;
-  method: TeamUserAuthMethod;
-  trx?: TransactionOrKnex;
-}) {
-  await TeamUser.query(args.trx)
-    .where("userId", args.userId)
-    .patch({ lastAuthMethod: args.method });
 }
 
 /**
@@ -121,20 +175,18 @@ export async function joinSSOTeams(input: {
   }
 }
 
-async function checkScimCreatedUser(args: { teamId: string; userId: string }) {
-  const scimUser = await TeamScimUser.query()
-    .select("id")
-    .findOne({ teamId: args.teamId, userId: args.userId, userCreated: true });
-  return Boolean(scimUser);
-}
-
 export async function getOrCreateUserAccountFromSaml(input: {
   email: string;
   teamAccount: Account;
   ssoSubject: string;
   /** The user of the session the SAML login completes in, if any. */
   signedInUserId: string | null;
-}): Promise<Account> {
+  /** Whether that user confirmed linking their account to the team's SSO. */
+  linkConfirmed: boolean;
+}): Promise<
+  | { type: "login"; account: Account; creation: boolean }
+  | { type: "confirm-link" }
+> {
   const email = sanitizeEmail(input.email);
   const now = new Date().toISOString();
   const domain = email.split("@")[1]?.toLowerCase();
@@ -157,33 +209,39 @@ export async function getOrCreateUserAccountFromSaml(input: {
   ]);
 
   if (teamUser) {
-    invariant(teamUser.user?.account, "User and account not fetched");
-    await teamUser.$query().patch({
-      ssoVerifiedAt: now,
-      lastAuthMethod: "saml",
-    });
-    return teamUser.user.account;
+    await teamUser.$query().patch({ ssoVerifiedAt: now });
+    return { type: "login", account: teamUser.user.account, creation: false };
   }
 
+  const { user, account, creation } = await getOrCreateUserByVerifiedEmail(
+    email,
+    { assertedByTeamId: teamId },
+  );
   // The IdP is configured by the team, so it vouches for whatever email its
   // admin wants: trusting it with an account that already exists would let any
   // team sign in as anyone. Such an account is only linked once its owner has
-  // proven it is theirs — by being signed in to it — or when this team's SCIM
-  // created it in the first place.
-  const existingUser = await findUserByVerifiedEmail(email);
-  if (
-    existingUser &&
-    existingUser.id !== input.signedInUserId &&
-    !(await checkScimCreatedUser({ teamId, userId: existingUser.id }))
-  ) {
-    throw boom(
-      403,
-      `An Argos account already uses ${email}. Log in to it the way you usually do, then sign in with SAML again to link it.`,
-      { code: "SAML_ACCOUNT_LINK_REQUIRED" },
-    );
+  // proven it is theirs — by confirming the link while signed in to it — or
+  // when this team's SCIM created it and still provisions them as a member.
+  const isProvisioned = await checkIsScimProvisionedMember({
+    teamId,
+    userId: user.id,
+  });
+  if (!creation && !isProvisioned) {
+    if (user.id !== input.signedInUserId) {
+      throw boom(
+        403,
+        `An Argos account already uses ${email}. Log in to it the way you usually do, then sign in with SAML again to link it.`,
+        { code: "SAML_ACCOUNT_LINK_REQUIRED" },
+      );
+    }
+    // Being signed in is not consent on its own: any page can send a
+    // signed-in user through a team's IdP, and the callback page exchanges
+    // the code without asking.
+    if (!input.linkConfirmed) {
+      return { type: "confirm-link" };
+    }
   }
 
-  const { user, account } = await getOrCreateUserByVerifiedEmail(email);
   // Even a user created just now may be a member: creating it accepts the
   // invites pending for its email.
   await TeamUser.query()
@@ -193,11 +251,10 @@ export async function getOrCreateUserAccountFromSaml(input: {
       userLevel: team.defaultUserLevel,
       ssoSubject: input.ssoSubject,
       ssoVerifiedAt: now,
-      lastAuthMethod: "saml",
     })
     .onConflict(["teamId", "userId"])
-    .merge(["ssoSubject", "ssoVerifiedAt", "lastAuthMethod", "updatedAt"]);
-  return account;
+    .merge(["ssoSubject", "ssoVerifiedAt", "updatedAt"]);
+  return { type: "login", account, creation };
 }
 
 /**
@@ -209,7 +266,20 @@ export async function getOrCreateUserAccountFromSaml(input: {
  * nothing they can act on. An `HTTPError` is what both API layers understand.
  */
 export function parseAccountName(name: string): string {
-  const parsed = AccountNameSchema.safeParse(name);
+  return parseName(AccountNameSchema, name);
+}
+
+/**
+ * Validate a name a user gives a team. Stricter than `parseAccountName`, which
+ * still serves names Argos takes from elsewhere, like a GitHub organization's
+ * login.
+ */
+export function parseTeamName(name: string): string {
+  return parseName(TeamNameSchema, name);
+}
+
+function parseName(schema: typeof AccountNameSchema, name: string): string {
+  const parsed = schema.safeParse(name);
   if (!parsed.success) {
     throw boom(400, parsed.error.issues[0]?.message ?? "Invalid name.", {
       field: "name",
@@ -400,7 +470,6 @@ async function getOrCreateUserAccountFromThirdParty<
     invariant(user, "Expected attachToAccount to be a user account");
 
     if (existingUser) {
-      invariant(existingUser.account, "Account not fetched");
       if (user.id !== existingUser.id) {
         throw boom(
           400,
@@ -424,7 +493,6 @@ async function getOrCreateUserAccountFromThirdParty<
       if ("user" in thirdPartyKey) {
         await user.$query().patch({ [thirdPartyKey.user]: model.id });
       } else if ("account" in thirdPartyKey) {
-        invariant(user.account, "Expected user.account to be defined");
         await user.account
           .$query()
           .patch({ [thirdPartyKey.account]: model.id });
@@ -477,14 +545,12 @@ async function getOrCreateUserAccountFromThirdParty<
       }
 
       // Then choose the user by order of potential emails
-      const userWithEmail = allEmails.reduce<User | null>((acc, email) => {
+      const userWithEmail = allEmails.reduce<
+        (typeof existingUsers)[number] | null
+      >((acc, email) => {
         return (
           acc ??
           existingUsers.find((user) => {
-            invariant(
-              user.verifiedEmails,
-              "Expected user.verifiedEmails to be defined",
-            );
             return user.verifiedEmails.some(
               (userEmail) => userEmail.email === email,
             );
@@ -501,8 +567,6 @@ async function getOrCreateUserAccountFromThirdParty<
   })();
 
   if (existingUser) {
-    invariant(existingUser.account, "Account not fetched");
-
     await transaction(async (trx) => {
       // Either update the id or the email if needed
       const userData = getPartialModelUpdate(existingUser, {
@@ -510,8 +574,6 @@ async function getOrCreateUserAccountFromThirdParty<
         deletedAt: null,
         ...("user" in thirdPartyKey ? { [thirdPartyKey.user]: model.id } : {}),
       });
-
-      invariant(existingUser.account, "account must be defined");
 
       const accountData = getPartialModelUpdate(
         existingUser.account,
@@ -525,7 +587,12 @@ async function getOrCreateUserAccountFromThirdParty<
           if (
             !existingUser.email &&
             email &&
-            (await claimVerifiedEmail({ trx, email, userId: existingUser.id }))
+            (await claimEmail({
+              trx,
+              email,
+              userId: existingUser.id,
+              verified: true,
+            }))
           ) {
             await acceptAllInvitesForEmail({
               trx,
@@ -560,6 +627,7 @@ async function getOrCreateUserAccountFromThirdParty<
   const { account } = await createAccount({
     email,
     slug,
+    emailVerified: true,
     userData: "user" in thirdPartyKey ? { [thirdPartyKey.user]: model.id } : {},
     accountData: {
       name: getName(model),
@@ -573,16 +641,19 @@ async function getOrCreateUserAccountFromThirdParty<
 }
 
 /**
- * Create a new user account.
+ * Create a new user account, accepting the invites pending for its email once
+ * it is verified.
  */
 async function createAccount(args: {
   email: string;
   slug: string;
-  accountData?: PartialModelRow<Account>;
+  emailVerified: boolean;
+  accountData?: PartialModelRow<Account> | undefined;
   userData?: PartialModelRow<User>;
 }) {
   const email = sanitizeEmail(args.email);
   const slug = await resolveAccountSlug(slugify(args.slug));
+  const { emailVerified } = args;
   const { account, user } = await transaction(async (trx) => {
     const userData: PartialModelRow<User> = { email, ...args.userData };
     const user = await User.query(trx).insertAndFetch(userData);
@@ -594,14 +665,14 @@ async function createAccount(args: {
     };
     const [account, claimed] = await Promise.all([
       Account.query(trx).insertAndFetch(accountData),
-      claimVerifiedEmail({ trx, email, userId: user.id }),
+      claimEmail({ trx, email, userId: user.id, verified: emailVerified }),
     ]);
     invariant(claimed, `Email ${email} is already verified on another user`);
     return { account, user };
   });
 
   await Promise.all([
-    acceptAllInvitesForEmail({ email, userId: user.id }),
+    emailVerified ? acceptAllInvitesForEmail({ email, userId: user.id }) : null,
     sendNotification({
       type: "welcome",
       data: {},
@@ -613,16 +684,21 @@ async function createAccount(args: {
 }
 
 /**
- * Accept all team invites for the given email.
+ * Accept all team invites for the given email, or only those of `teamId`.
  */
 async function acceptAllInvitesForEmail(input: {
   email: string;
   userId: string;
+  teamId?: string;
   trx?: TransactionOrKnex;
 }) {
-  const teamInvites = await TeamInvite.query(input.trx)
-    .whereRaw(`"expiresAt" > now()`)
-    .where("email", input.email);
+  const pendingInvites = (trx?: TransactionOrKnex) => {
+    const query = TeamInvite.query(trx)
+      .whereRaw(`"expiresAt" > now()`)
+      .where("email", input.email);
+    return input.teamId ? query.where("teamId", input.teamId) : query;
+  };
+  const teamInvites = await pendingInvites(input.trx);
 
   if (teamInvites.length === 0) {
     return;
@@ -639,10 +715,7 @@ async function acceptAllInvitesForEmail(input: {
         }),
       ),
       // Delete all the invites as they have been accepted.
-      TeamInvite.query(trx)
-        .whereRaw(`"expiresAt" > now()`)
-        .where("email", input.email)
-        .delete(),
+      pendingInvites(trx).delete(),
     ]);
   });
 }
@@ -661,7 +734,6 @@ export async function requestEmailSignup(args: {
   const code = await generateAuthEmailCode(email);
 
   if (user) {
-    invariant(user.account, "Account not fetched");
     await sendEmailTemplate({
       template: "signup_signin_verification",
       data: {
@@ -708,7 +780,6 @@ export async function requestEmailSignin(args: {
 
   const code = await generateAuthEmailCode(email);
 
-  invariant(user.account, "Account not fetched");
   await sendEmailTemplate({
     template: "signin_verification",
     data: {
@@ -757,8 +828,6 @@ export async function authenticateWithEmail(args: {
     });
   }
 
-  const { user, account, creation } =
-    await getOrCreateUserByVerifiedEmail(email);
-  await markUserLastAuthMethod({ userId: user.id, method: "email" });
+  const { account, creation } = await getOrCreateUserByVerifiedEmail(email);
   return { account, creation };
 }
