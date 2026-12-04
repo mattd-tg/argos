@@ -90,10 +90,6 @@ function UserMenu(props: { account: AuthAccount }) {
   const hotkeysDialog = useBuildHotkeysDialogState();
   const { colorMode, setColorMode } = useColorMode();
 
-  function handleLogout() {
-    logout();
-  }
-
   return (
     <MenuRoot>
       <MenuTrigger>
@@ -163,7 +159,7 @@ function UserMenu(props: { account: AuthAccount }) {
         {config.auth.gatewayManaged ? null : (
           <>
             <MenuSeparator />
-            <MenuItem icon={<LogOutIcon />} onAction={handleLogout}>
+            <MenuItem icon={<LogOutIcon />} onAction={() => logout()}>
               Logout
             </MenuItem>
           </>

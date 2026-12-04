@@ -243,10 +243,6 @@ function UserSessions(props: { sessions: readonly Session[] }) {
 
   const revoking = useDialogValueState<Session | null>(null);
 
-  function handleLogout() {
-    logout();
-  }
-
   return (
     <Card>
       <CardBody>
@@ -273,7 +269,7 @@ function UserSessions(props: { sessions: readonly Session[] }) {
                       <Button
                         variant="secondary"
                         size="small"
-                        onClick={handleLogout}
+                        onClick={() => logout()}
                       >
                         Log out
                       </Button>

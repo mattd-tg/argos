@@ -51,9 +51,6 @@ export function AddUserEmailDialog() {
   });
   const serverError = form.formState.errors.root?.serverError;
   const client = useApolloClient();
-  function handleSwitchAccount() {
-    logout();
-  }
   const onSubmit: SubmitHandler<Inputs> = async (data) => {
     await client.mutate({
       mutation: AddUserEmailMutation,
@@ -115,7 +112,7 @@ export function AddUserEmailDialog() {
                 the account deletion.
               </p>
               {config.auth.gatewayManaged ? null : (
-                <Button className="self-center" onClick={handleSwitchAccount}>
+                <Button className="self-center" onClick={() => logout()}>
                   Switch account
                 </Button>
               )}

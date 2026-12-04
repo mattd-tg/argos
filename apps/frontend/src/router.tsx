@@ -22,6 +22,7 @@ import { AuthenticationError, logout } from "./containers/Auth";
 import { ErrorPage } from "./pages/ErrorPage";
 import { NotFound } from "./pages/NotFound";
 import { RequireTeamSignIn } from "./pages/RequireTeamSignIn";
+import { nativeAuthPage } from "./router-gateway";
 import { Loader } from "./ui/Loader";
 import { TooltipProvider } from "./ui/Tooltip";
 import {
@@ -236,12 +237,12 @@ export const router: ReturnType<typeof createBrowserRouter> =
             {
               path: "login",
               HydrateFallback,
-              lazy: () => import("./pages/Login"),
+              lazy: nativeAuthPage(() => import("./pages/Login")),
             },
             {
               path: "signup",
               HydrateFallback,
-              lazy: () => import("./pages/Signup"),
+              lazy: nativeAuthPage(() => import("./pages/Signup")),
             },
             {
               path: "invite/:inviteSecret",
