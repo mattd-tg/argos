@@ -292,6 +292,12 @@ export function createConfig() {
         default: false,
         env: "S3_FORCE_PATH_STYLE",
       },
+      checksums: {
+        doc: "Whether the S3 store enforces and keeps SHA-256 checksums on uploads (`sha256`), or not (`none`, Google Cloud Storage): Argos then hashes the stored bytes itself",
+        format: ["sha256", "none"],
+        default: "sha256",
+        env: "S3_CHECKSUMS",
+      },
       publicImageBaseUrl: {
         doc: "Public URL for screenshots",
         format: String,

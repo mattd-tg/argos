@@ -381,6 +381,7 @@ export async function initializeSecrets(hmacFile) {
         AWS_ENDPOINT_URL_S3: "https://storage.googleapis.com",
         S3_FORCE_PATH_STYLE: "false",
         AWS_REQUEST_CHECKSUM_CALCULATION: "WHEN_REQUIRED",
+        S3_CHECKSUMS: "none",
         AWS_EC2_METADATA_DISABLED: "true",
         AWS_ACCESS_KEY_ID: hmac.accessId,
         AWS_SECRET_ACCESS_KEY: hmac.secret,
@@ -468,6 +469,9 @@ export async function stageRuntime({
     ...supplied,
     TWINGATE_GATEWAY_ENTRY_GROUP: outputs.deployment.entry_group,
     TWINGATE_GATEWAY_ADMIN_GROUP: outputs.deployment.admin_group ?? "",
+    // GCS refuses S3 checksum uploads: runtimes staged before the setting
+    // existed pick it up here.
+    S3_CHECKSUMS: "none",
   };
   const pins = await readProtectedJson(join(STATE, "secret-versions.json"));
   const recordPath = join(STATE, "runtime-candidates.json");

@@ -1,6 +1,7 @@
 import { createPresignedPost } from "@aws-sdk/s3-presigned-post";
 
 import { toS3ChecksumSha256, type S3Client } from "./s3";
+import { storeChecksSha256 } from "./unchecked-sha256";
 
 /** How long a signed upload stays valid. */
 export const UPLOAD_EXPIRES_IN_SECONDS = 1800; // 30 minutes
@@ -29,7 +30,9 @@ export function signChecksumPost(input: {
     Expires: UPLOAD_EXPIRES_IN_SECONDS,
     Fields: {
       "Content-Type": input.contentType,
-      "x-amz-checksum-sha256": toS3ChecksumSha256(input.sha256),
+      ...(storeChecksSha256()
+        ? { "x-amz-checksum-sha256": toS3ChecksumSha256(input.sha256) }
+        : {}),
     },
     Conditions: [["content-length-range", input.minBytes, input.maxBytes]],
   });

@@ -5,6 +5,10 @@ import config from "@/config";
 import { MediaDiff, MediaVersion } from "@/database/models";
 import { nullIfMissing } from "@/storage/checkIfExists";
 import { getS3Client, toS3ChecksumSha256 } from "@/storage/s3";
+import {
+  hashStoredObject,
+  storeChecksSha256,
+} from "@/storage/unchecked-sha256";
 import { chunk } from "@/util/chunk";
 
 import { getMediaHashFromKey } from "./key";
@@ -18,6 +22,7 @@ import { getMediaHashFromKey } from "./key";
  * `verified` says S3 stored a SHA-256 equal to the hash the key names. Only an
  * upload through the signed policy stores one, and S3 refuses bytes that don't
  * match it, so an unverified object was uploaded before the policy signed it.
+ * With `s3.checksums` set to `none` it hashes the stored bytes instead.
  */
 export async function headMediaObject(key: string): Promise<{
   size: number;
@@ -42,7 +47,15 @@ export async function headMediaObject(key: string): Promise<{
     size: result.ContentLength ?? 0,
     contentType: result.ContentType ?? null,
     verified:
-      hash !== null && result.ChecksumSHA256 === toS3ChecksumSha256(hash),
+      hash !== null &&
+      (storeChecksSha256()
+        ? result.ChecksumSHA256 === toS3ChecksumSha256(hash)
+        : await hashStoredObject({
+            s3: getS3Client(),
+            Bucket: config.get("s3.screenshotsBucket"),
+            Key: key,
+            sha256: hash,
+          })),
   };
 }
 

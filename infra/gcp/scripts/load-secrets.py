@@ -44,6 +44,7 @@ REQUIRED_RUNTIME_KEYS = {
     "AWS_ENDPOINT_URL_S3",
     "S3_FORCE_PATH_STYLE",
     "AWS_REQUEST_CHECKSUM_CALCULATION",
+    "S3_CHECKSUMS",
     "AWS_EC2_METADATA_DISABLED",
     "NODE_EXTRA_CA_CERTS",
     "TRACK_NPM_PACKAGE_VERSIONS",
@@ -232,6 +233,7 @@ def main() -> int:
         "S3_FORCE_PATH_STYLE": "false",
         "S3_REGION": "auto",
         "AWS_REQUEST_CHECKSUM_CALCULATION": "WHEN_REQUIRED",
+        "S3_CHECKSUMS": "none",
         "S3_PUBLIC_IMAGE_BASE_URL": "",
     }
     if any(runtime.get(key) != value for key, value in expected_storage.items()):
