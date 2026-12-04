@@ -1,17 +1,17 @@
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { S3Client } from "@aws-sdk/client-s3";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import config from "@/config";
 
 import { get } from "./get";
+import { createS3Client } from "./s3";
 import { uploadFromFilePath } from "./upload";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
 
 describe("#get", () => {
-  const s3 = new S3Client({ region: "eu-west-1" });
+  const s3 = createS3Client();
 
   afterAll(() => {
     s3.destroy();

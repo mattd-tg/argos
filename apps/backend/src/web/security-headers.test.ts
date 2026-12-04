@@ -1,6 +1,6 @@
 import { S3Client } from "@aws-sdk/client-s3";
 import request from "supertest";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import config from "@/config";
 import { getSignedObjectUrl } from "@/storage/signed-url";
@@ -137,6 +137,7 @@ describe("app security headers", () => {
       config.set("s3.screenshotsBucket", originalBucket);
       config.set("s3.endpoint", originalEndpoint);
       config.set("s3.forcePathStyle", originalForcePathStyle);
+      vi.unstubAllEnvs();
     });
 
     it("authorizes signed images through a path-style endpoint", async () => {
@@ -188,6 +189,9 @@ describe("app security headers", () => {
     });
 
     it("authorizes path-style signed URLs on the default AWS endpoint", async () => {
+      // The SDK reads it itself, so a run against an S3 emulator would sign
+      // for the emulator instead.
+      vi.stubEnv("AWS_ENDPOINT_URL_S3", undefined);
       config.set("s3.screenshotsBucket", "argos-poc-screenshots");
       config.set("s3.endpoint", "");
       config.set("s3.forcePathStyle", true);

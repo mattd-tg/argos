@@ -30,6 +30,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    services:
+      # Stands in for S3 where the repository has no AWS credentials, such as
+      # a fork: see "Use the S3 emulator" below.
+      s3:
+        image: adobe/s3mock:5.2.3
+        ports:
+          - 9090:9090
+        env:
+          COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: argos-ci-test
+
     steps:
       - name: Check out repository code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,14 +54,24 @@ jobs:
       - name: Run static checks
         run: pnpm exec -- turbo run static-checks
 
+      - name: Use the S3 emulator without AWS credentials
+        env:
+          REPOSITORY_AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        run: |
+          if [ -z "$REPOSITORY_AWS_ACCESS_KEY_ID" ]; then
+            printf '%s\n' \
+              AWS_ENDPOINT_URL_S3=http://localhost:9090 \
+              S3_FORCE_PATH_STYLE=true >> "$GITHUB_ENV"
+          fi
+
       - name: Run unit tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: pnpm run test:unit
         env:
           NODE_ENV: test
           TZ: UTC
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID || 'test' }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY || 'test' }}
 
   storybook:
     runs-on: ubuntu-latest
@@ -90,8 +110,10 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: pnpm --dir apps/frontend run build-storybook
 
+      # A fork has no token, and tokenless uploads need an Argos project linked
+      # to the repository.
       - name: Publish Storybook to Argos
-        if: ${{ !cancelled() && steps.build-storybook.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build-storybook.outcome == 'success' && env.ARGOS_TOKEN != '' }}
         run: pnpm --dir apps/frontend run deploy-storybook
 
   integration-test:
@@ -104,10 +126,19 @@ jobs:
     env:
       NODE_ENV: test
       TZ: UTC
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID || 'test' }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY || 'test' }}
 
     services:
+      # Stands in for S3 where the repository has no AWS credentials, such as
+      # a fork: see "Use the S3 emulator" below.
+      s3:
+        image: adobe/s3mock:5.2.3
+        ports:
+          - 9090:9090
+        env:
+          COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: argos-ci-test
+
       redis:
         image: redis:6-alpine
         ports:
@@ -158,6 +189,16 @@ jobs:
         run: pnpm run setup
         env:
           BUILD_MODE: production
+
+      - name: Use the S3 emulator without AWS credentials
+        env:
+          REPOSITORY_AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        run: |
+          if [ -z "$REPOSITORY_AWS_ACCESS_KEY_ID" ]; then
+            printf '%s\n' \
+              AWS_ENDPOINT_URL_S3=http://localhost:9090 \
+              S3_FORCE_PATH_STYLE=true >> "$GITHUB_ENV"
+          fi
 
       - name: Test
         run: pnpm run test:integration --shard=${{ matrix.shard }}/3

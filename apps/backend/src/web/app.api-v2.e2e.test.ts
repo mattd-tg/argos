@@ -234,67 +234,72 @@ describe("api v2", () => {
         );
       });
 
-      it("creates build and secure upload fields", async () => {
-        const res = await request(app)
-          .post("/v2/builds")
-          .set("Host", "api.argos-ci.dev")
-          .set("Authorization", "Bearer awesome-token")
-          .send({
-            commit: "b6bf264029c03888b7fb7e6db7386f3b245b77b0",
-            screenshots: [
-              {
-                key: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-                contentType: "image/jpeg",
-              },
-              {
-                key: "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589",
-                contentType: "application/json",
-              },
-            ],
-            branch: "main",
-            name: "current",
-            prNumber: 12,
-            mode: null,
-          })
-          .expect(201);
+      // S3 answers a POST upload with 204; S3 emulators answer 200.
+      it.skipIf(process.env["AWS_ENDPOINT_URL_S3"])(
+        "creates build and secure upload fields",
+        async () => {
+          const res = await request(app)
+            .post("/v2/builds")
+            .set("Host", "api.argos-ci.dev")
+            .set("Authorization", "Bearer awesome-token")
+            .send({
+              commit: "b6bf264029c03888b7fb7e6db7386f3b245b77b0",
+              screenshots: [
+                {
+                  key: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                  contentType: "image/jpeg",
+                },
+                {
+                  key: "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589",
+                  contentType: "application/json",
+                },
+              ],
+              branch: "main",
+              name: "current",
+              prNumber: 12,
+              mode: null,
+            })
+            .expect(201);
 
-        expect(res.body.screenshots).toEqual([
-          {
-            key: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-            postUrl: expect.any(String),
-            fields: expect.objectContaining({
-              "Content-Type": "image/jpeg",
-            }),
-          },
-          {
-            key: "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589",
-            postUrl: expect.any(String),
-            fields: expect.objectContaining({
-              "Content-Type": "application/json",
-            }),
-          },
-        ]);
+          expect(res.body.screenshots).toEqual([
+            {
+              key: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+              postUrl: expect.any(String),
+              fields: expect.objectContaining({
+                "Content-Type": "image/jpeg",
+              }),
+            },
+            {
+              key: "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589",
+              postUrl: expect.any(String),
+              fields: expect.objectContaining({
+                "Content-Type": "application/json",
+              }),
+            },
+          ]);
 
-        const [imageUpload, jsonUpload] = res.body.screenshots as UploadEntry[];
-        if (
-          !imageUpload ||
-          !jsonUpload ||
-          !isSecureUpload(imageUpload) ||
-          !isSecureUpload(jsonUpload)
-        ) {
-          throw new Error("Expected two secure upload targets");
-        }
-        await uploadFileWithPostUrl(
-          imageUpload,
-          Buffer.from("secure upload"),
-          "image/jpeg",
-        );
-        await uploadFileWithPostUrl(
-          jsonUpload,
-          Buffer.from('{"ok":true}'),
-          "application/json",
-        );
-      });
+          const [imageUpload, jsonUpload] = res.body
+            .screenshots as UploadEntry[];
+          if (
+            !imageUpload ||
+            !jsonUpload ||
+            !isSecureUpload(imageUpload) ||
+            !isSecureUpload(jsonUpload)
+          ) {
+            throw new Error("Expected two secure upload targets");
+          }
+          await uploadFileWithPostUrl(
+            imageUpload,
+            Buffer.from("secure upload"),
+            "image/jpeg",
+          );
+          await uploadFileWithPostUrl(
+            jsonUpload,
+            Buffer.from('{"ok":true}'),
+            "application/json",
+          );
+        },
+      );
 
       it("rejects requests with both legacy and secure screenshot inputs", async () => {
         await request(app)

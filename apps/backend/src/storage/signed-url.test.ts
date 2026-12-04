@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import config from "@/config";
 
+import { createS3Client } from "./s3";
 import { getSignedObjectUrl } from "./signed-url";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
@@ -15,7 +16,7 @@ describe("#getSignedObjectUrl", () => {
   let s3: S3Client;
 
   beforeEach(() => {
-    s3 = new S3Client({ region: "eu-west-1" });
+    s3 = createS3Client();
   });
 
   afterEach(() => {

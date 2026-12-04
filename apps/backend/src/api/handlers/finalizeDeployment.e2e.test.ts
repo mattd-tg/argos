@@ -39,66 +39,71 @@ const test = base.extend<{
   },
 });
 
-describe("finalizeDeployment", () => {
-  beforeAll(() => {
-    z.globalRegistry.clear();
-  });
+// Finalizing writes to DynamoDB and invalidates CloudFront, which an S3
+// emulator does not stand in for: a fork's CI runs against one.
+describe.skipIf(process.env["AWS_ENDPOINT_URL_S3"])(
+  "finalizeDeployment",
+  () => {
+    beforeAll(() => {
+      z.globalRegistry.clear();
+    });
 
-  test("creates an internal project domain and aliases it for production deployments", async ({
-    deployment,
-  }) => {
-    await request(app)
-      .post(`/deployments/${deployment.id}/finalize`)
-      .set("Authorization", "Bearer the-awesome-token")
-      .expect(200);
+    test("creates an internal project domain and aliases it for production deployments", async ({
+      deployment,
+    }) => {
+      await request(app)
+        .post(`/deployments/${deployment.id}/finalize`)
+        .set("Authorization", "Bearer the-awesome-token")
+        .expect(200);
 
-    await expect(
-      ProjectDomain.query().findOne({
+      await expect(
+        ProjectDomain.query().findOne({
+          projectId: deployment.projectId,
+          environment: "production",
+          internal: true,
+        }),
+      ).resolves.toMatchObject({
+        domain: "docs.dev.argos-ci.live",
+      });
+
+      const aliases = await DeploymentAlias.query()
+        .where("deploymentId", deployment.id)
+        .orderBy("alias", "asc");
+
+      expect(aliases.map((alias) => alias.alias)).toEqual([
+        "docs-main-awesome-team",
+        "docs.dev.argos-ci.live",
+      ]);
+    });
+
+    test("reuses the existing internal project domain for production deployments", async ({
+      deployment,
+    }) => {
+      await factory.ProjectDomain.create({
         projectId: deployment.projectId,
+        domain: "custom.dev.argos-ci.live",
         environment: "production",
         internal: true,
-      }),
-    ).resolves.toMatchObject({
-      domain: "docs.dev.argos-ci.live",
+      });
+
+      await request(app)
+        .post(`/deployments/${deployment.id}/finalize`)
+        .set("Authorization", "Bearer the-awesome-token")
+        .expect(200);
+
+      await expect(
+        ProjectDomain.query()
+          .where("projectId", deployment.projectId)
+          .where("environment", "production")
+          .where("internal", true),
+      ).resolves.toHaveLength(1);
+
+      await expect(
+        DeploymentAlias.query().findOne({
+          deploymentId: deployment.id,
+          alias: "custom.dev.argos-ci.live",
+        }),
+      ).resolves.toBeTruthy();
     });
-
-    const aliases = await DeploymentAlias.query()
-      .where("deploymentId", deployment.id)
-      .orderBy("alias", "asc");
-
-    expect(aliases.map((alias) => alias.alias)).toEqual([
-      "docs-main-awesome-team",
-      "docs.dev.argos-ci.live",
-    ]);
-  });
-
-  test("reuses the existing internal project domain for production deployments", async ({
-    deployment,
-  }) => {
-    await factory.ProjectDomain.create({
-      projectId: deployment.projectId,
-      domain: "custom.dev.argos-ci.live",
-      environment: "production",
-      internal: true,
-    });
-
-    await request(app)
-      .post(`/deployments/${deployment.id}/finalize`)
-      .set("Authorization", "Bearer the-awesome-token")
-      .expect(200);
-
-    await expect(
-      ProjectDomain.query()
-        .where("projectId", deployment.projectId)
-        .where("environment", "production")
-        .where("internal", true),
-    ).resolves.toHaveLength(1);
-
-    await expect(
-      DeploymentAlias.query().findOne({
-        deploymentId: deployment.id,
-        alias: "custom.dev.argos-ci.live",
-      }),
-    ).resolves.toBeTruthy();
-  });
-});
+  },
+);

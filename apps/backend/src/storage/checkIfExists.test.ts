@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import config from "@/config";
 
 import { checkIfExists } from "./checkIfExists";
+import { createS3Client } from "./s3";
 import { uploadFromFilePath } from "./upload";
 
 const __dirname = fileURLToPath(new URL(".", import.meta.url));
@@ -14,7 +15,7 @@ describe("#download", () => {
   let s3: S3Client;
 
   beforeAll(async () => {
-    s3 = new S3Client({ region: "eu-west-1" });
+    s3 = createS3Client();
     await uploadFromFilePath({
       s3,
       Bucket: config.get("s3.screenshotsBucket"),
