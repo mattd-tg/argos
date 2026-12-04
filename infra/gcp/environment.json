@@ -4,6 +4,10 @@
     "title": "Argos PoC",
     "domain": "argos-poc.internal"
   },
+  "team": {
+    "name": "Twingate",
+    "slug": "twingate"
+  },
   "gcp": {
     "project": "twingate-playground",
     "projectNumber": "417269620845",

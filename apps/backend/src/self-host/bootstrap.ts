@@ -13,8 +13,6 @@ import { transaction } from "@/database/transaction";
 import { getSlugFromEmail, sanitizeEmail } from "@/util/email";
 
 const INITIALIZATION_LOCK_KEY = "self-host-bootstrap:argos:screenshots";
-const INITIAL_TEAM_ACCOUNT_NAME = "Argos";
-const INITIAL_TEAM_ACCOUNT_SLUG = "argos";
 const INITIAL_PLAN_NAME = "self-hosted";
 const INITIAL_PROJECT_NAME = "screenshots";
 
@@ -32,11 +30,12 @@ function bootstrapStateError(): Error {
 
 async function readBootstrapState(
   email: string,
+  teamSlug: string,
   trx: TransactionOrKnex,
 ): Promise<SelfHostBootstrapResult | null> {
   const userEmail = await UserEmail.query(trx).findOne({ email }).forUpdate();
   const teamAccount = await Account.query(trx)
-    .findOne({ slug: INITIAL_TEAM_ACCOUNT_SLUG })
+    .findOne({ slug: teamSlug })
     .forUpdate();
 
   if (!userEmail && !teamAccount) {
@@ -76,13 +75,14 @@ async function readBootstrapState(
 interface CreateBootstrapStateProps {
   email: string;
   name: string;
+  team: BootstrapTeam;
   trx: TransactionOrKnex;
 }
 
 async function createBootstrapState(
   props: CreateBootstrapStateProps,
 ): Promise<SelfHostBootstrapResult> {
-  const { email, name, trx } = props;
+  const { email, name, team: teamProps, trx } = props;
   const user = await User.query(trx).insertAndFetch({ email });
   await UserEmail.query(trx).insert({
     email,
@@ -110,8 +110,8 @@ async function createBootstrapState(
   const teamAccount = await Account.query(trx).insertAndFetch({
     teamId: team.id,
     forcedPlanId: plan.id,
-    name: INITIAL_TEAM_ACCOUNT_NAME,
-    slug: INITIAL_TEAM_ACCOUNT_SLUG,
+    name: teamProps.name,
+    slug: teamProps.slug,
   });
   await TeamUser.query(trx).insert({
     userId: user.id,
@@ -132,15 +132,21 @@ async function createBootstrapState(
   };
 }
 
+interface BootstrapTeam {
+  name: string;
+  slug: string;
+}
+
 interface BootstrapSelfHostProps {
   email: string;
   name: string;
+  team: BootstrapTeam;
 }
 
 export async function bootstrapSelfHost(
   props: BootstrapSelfHostProps,
 ): Promise<SelfHostBootstrapResult> {
-  const { email: rawEmail, name: rawName } = props;
+  const { email: rawEmail, name: rawName, team } = props;
   const email = sanitizeEmail(rawEmail);
   const name = rawName.trim();
   if (!name) {
@@ -153,8 +159,8 @@ export async function bootstrapSelfHost(
     ]);
 
     return (
-      (await readBootstrapState(email, trx)) ??
-      createBootstrapState({ email, name, trx })
+      (await readBootstrapState(email, team.slug, trx)) ??
+      createBootstrapState({ email, name, team, trx })
     );
   });
 }

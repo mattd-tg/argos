@@ -27,24 +27,31 @@ function assertOperatorEnvironment(): void {
 }
 
 const USAGE =
-  "usage: bootstrap.ts bootstrap --email <operator email> --name <display name>";
+  "usage: bootstrap.ts bootstrap --email <operator email> --name <display name> --team-name <team name> --team-slug <team slug>";
 
-function parseBootstrapInput(args: string[]): { email: string; name: string } {
+function parseBootstrapInput(args: string[]) {
   const { values, positionals } = parseArgs({
     args,
-    options: { email: { type: "string" }, name: { type: "string" } },
+    options: {
+      email: { type: "string" },
+      name: { type: "string" },
+      "team-name": { type: "string" },
+      "team-slug": { type: "string" },
+    },
     allowPositionals: true,
   });
-  const { email, name } = values;
+  const { email, name, "team-name": teamName, "team-slug": teamSlug } = values;
   if (
     positionals.length !== 1 ||
     positionals[0] !== "bootstrap" ||
     !email ||
-    !name
+    !name ||
+    !teamName ||
+    !teamSlug
   ) {
     throw new Error(USAGE);
   }
-  return { email, name };
+  return { email, name, team: { name: teamName, slug: teamSlug } };
 }
 
 function errorReason(error: unknown): string {

@@ -14,11 +14,21 @@ async function runOperatorCommand(path, bin, parameters) {
   }
 }
 
-export async function bootstrap(path, { email, name }) {
+export async function bootstrap(path, { email, name, team }) {
   const result = await runOperatorCommand(
     path,
     "apps/backend/dist/self-host/bin/bootstrap.js",
-    ["bootstrap", "--email", email, "--name", name],
+    [
+      "bootstrap",
+      "--email",
+      email,
+      "--name",
+      name,
+      "--team-name",
+      team.name,
+      "--team-slug",
+      team.slug,
+    ],
   );
   if (
     !result ||

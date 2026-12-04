@@ -458,6 +458,7 @@ async function install(
   const { userId, teamAccountId, projectId } = await bootstrap(path, {
     email: OPERATOR_EMAIL,
     name: "Argos administrator",
+    team: ENVIRONMENT.team,
   });
   await provisionIdentity(path, {
     subject: deployment.operator_subject,

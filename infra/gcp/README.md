@@ -28,6 +28,10 @@ file and `provision.env`, then provision fresh.
   `gateway` hostnames, their certificates, and the root CA's name constraint.
   Release files carry `__DOMAIN__`, `__TWINGATE_NETWORK__` and
   `__TWINGATE_HOST__`, which the deploy scripts fill in.
+- `team` (`Twingate` / `twingate`) is the name and slug of the Argos team
+  `install` creates, with the operator as owner. Gateway enrollment admits
+  everyone into it. Only `install` reads it: on a running deployment, rename
+  the team in its settings instead.
 - Names that exist only on the VM stay `argos-poc` in every deployment: the
   metadata attributes, `/srv/argos-poc`, `/run/argos-poc`, the systemd units,
   the Compose project and networks, and the data disk's device name.

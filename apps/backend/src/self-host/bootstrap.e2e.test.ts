@@ -24,6 +24,7 @@ describe("self-host bootstrap", () => {
     const input = {
       email: "administrator@example.test",
       name: "Argos administrator",
+      team: { name: "Twingate", slug: "twingate" },
     };
     let credentials: SelfHostBootstrapResult;
     try {
