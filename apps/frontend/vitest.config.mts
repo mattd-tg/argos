@@ -53,7 +53,9 @@ export default mergeConfig(
               },
             }),
             argosVitestPlugin({
-              uploadToArgos: env.CI === "true",
+              // A fork's CI has no token, and tokenless upload needs a
+              // project linked to the repository.
+              uploadToArgos: env.CI === "true" && Boolean(env.ARGOS_TOKEN),
             }),
           ],
           test: {
