@@ -56,7 +56,12 @@ const config = defineConfig({
     [
       "@argos-ci/playwright/reporter",
       createArgosReporterOptions({
-        uploadToArgos: !!process.env.CI,
+        // Tokenless uploads work only from the repository linked to the
+        // Argos project.
+        uploadToArgos:
+          !!process.env.CI &&
+          (!!process.env.ARGOS_TOKEN ||
+            process.env.GITHUB_REPOSITORY === "argos-ci/argos"),
       }),
     ],
   ],
