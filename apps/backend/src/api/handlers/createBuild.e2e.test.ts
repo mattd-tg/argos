@@ -5,6 +5,7 @@ import z from "zod";
 
 import { Build, Commit, type Project } from "@/database/models";
 import { factory, setupDatabase } from "@/database/testing";
+import { onAwsS3 } from "@/storage/testing-store";
 
 import { createTestHandlerApp } from "../test-util";
 import { createBuild } from "./createBuild";
@@ -55,7 +56,10 @@ describe("createBuild", () => {
     });
   });
 
-  test("binds each upload to the SHA-256 its key declares", async () => {
+  test("binds each upload to the SHA-256 its key declares", async ({
+    skip,
+  }) => {
+    skip(!onAwsS3);
     const key = "ab".repeat(32);
 
     const res = await request(app)

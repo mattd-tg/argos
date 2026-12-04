@@ -11,6 +11,7 @@ import { Project } from "@/database/models";
 import { factory, setupDatabase } from "@/database/testing";
 import { getMediaKey } from "@/media/key";
 import { getS3Client } from "@/storage/s3";
+import { onAwsS3 } from "@/storage/testing-store";
 
 import { createTestHandlerApp } from "../test-util";
 import { createMediaHandler, finalizeMediaHandler } from "./media";
@@ -100,7 +101,9 @@ beforeAll(() => {
 
 test("S3 refuses bytes that do not match the declared SHA-256", async ({
   token,
+  skip,
 }) => {
+  skip(!onAwsS3);
   const png = await createUniquePng();
   const { media, upload } = await createMedia(token, {
     name: "shot.png",
@@ -118,7 +121,11 @@ test("S3 refuses bytes that do not match the declared SHA-256", async ({
   expect(res.body.status).toBe("ready");
 });
 
-test("reuses bytes already uploaded under the same key", async ({ token }) => {
+test("reuses bytes already uploaded under the same key", async ({
+  token,
+  skip,
+}) => {
+  skip(!onAwsS3);
   const png = await createUniquePng();
   const first = await createMedia(token, { name: "first.png", ...png });
   invariant(first.upload, "new bytes get an upload target");
@@ -141,7 +148,9 @@ test("reuses bytes already uploaded under the same key", async ({ token }) => {
 test("asks for a new upload over an object stored without a checksum", async ({
   token,
   project,
+  skip,
 }) => {
+  skip(!onAwsS3);
   const png = await createUniquePng();
   // How every media object was uploaded before the policy signed a checksum.
   const legacy = await createPresignedPost(getS3Client(), {

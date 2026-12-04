@@ -2,7 +2,8 @@ name: "S3 emulator"
 description: >-
   Point the S3 client at a local emulator when the repository has no AWS
   credentials, as on a fork. Pair with `secrets.AWS_* || 'test'` for the keys:
-  the SDK refuses to sign without some.
+  the SDK refuses to sign without some. s3mock keeps no checksums, like GCS,
+  so Argos hashes stored bytes itself (`S3_CHECKSUMS=none`).
 inputs:
   aws-access-key-id:
     description: "secrets.AWS_ACCESS_KEY_ID; empty selects the emulator"
@@ -20,7 +21,8 @@ runs:
           adobe/s3mock:5.2.3 > /dev/null
         printf '%s\n' \
           AWS_ENDPOINT_URL_S3=http://localhost:9090 \
-          S3_FORCE_PATH_STYLE=true >> "$GITHUB_ENV"
+          S3_FORCE_PATH_STYLE=true \
+          S3_CHECKSUMS=none >> "$GITHUB_ENV"
         until curl --silent --fail --output /dev/null http://localhost:9090; do
           sleep 1
         done

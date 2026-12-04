@@ -10,6 +10,7 @@ import {
   type PostUploadTarget,
   uploadFileWithPostUrl,
 } from "@/storage/testing";
+import { onAwsS3 } from "@/storage/testing-store";
 
 import { createTestHandlerApp } from "../test-util";
 import { createBuild } from "./createBuild";
@@ -63,7 +64,8 @@ beforeAll(() => {
   z.globalRegistry.clear();
 });
 
-test("records a file only once its object is in storage", async () => {
+test("records a file only once its object is in storage", async ({ skip }) => {
+  skip(!onAwsS3);
   const file = createUniqueFile();
   const first = await createBuildWith(file.hash);
 

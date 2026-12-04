@@ -19,6 +19,7 @@ import {
   uploadFileWithPostUrl,
   uploadFileWithPutUrl,
 } from "@/storage/testing";
+import { onAwsS3 } from "@/storage/testing-store";
 
 import { createTestHandlerApp } from "../test-util";
 import { createDeployment } from "./createDeployment";
@@ -76,7 +77,8 @@ beforeAll(() => {
   z.globalRegistry.clear();
 });
 
-test("registers content only once it is in the bucket", async () => {
+test("registers content only once it is in the bucket", async ({ skip }) => {
+  skip(!onAwsS3);
   const file = createUniqueFile();
   const first = await createDeploymentWith(file);
 
@@ -101,7 +103,8 @@ test("registers content only once it is in the bucket", async () => {
   expect(third.uploadFiles).toEqual([]);
 });
 
-test("S3 refuses a POST whose bytes don't match the hash", async () => {
+test("S3 refuses a POST whose bytes don't match the hash", async ({ skip }) => {
+  skip(!onAwsS3);
   const file = createUniqueFile();
   const { uploadFiles } = await createDeploymentWith(file);
   const [upload] = uploadFiles;
@@ -112,7 +115,10 @@ test("S3 refuses a POST whose bytes don't match the hash", async () => {
   expect(await response.text()).toContain("<Code>BadDigest</Code>");
 });
 
-test("holds each file to the size it declares, up to the limit", async () => {
+test("holds each file to the size it declares, up to the limit", async ({
+  skip,
+}) => {
+  skip(!onAwsS3);
   const file = createUniqueFile();
 
   const refused = await postDeployment({
@@ -139,7 +145,10 @@ test("holds each file to the size it declares, up to the limit", async () => {
   expect(await put.text()).toContain("<Code>SignatureDoesNotMatch</Code>");
 });
 
-test("publishes a PUT upload only once its bytes match the hash", async () => {
+test("publishes a PUT upload only once its bytes match the hash", async ({
+  skip,
+}) => {
+  skip(!onAwsS3);
   const file = createUniqueFile();
   const deployment = await createDeploymentWith(file);
   const [upload] = deployment.uploadFiles;
@@ -162,7 +171,8 @@ test("publishes a PUT upload only once its bytes match the hash", async () => {
   expect(next.uploadFiles).toEqual([]);
 });
 
-test("deploys an empty file", async () => {
+test("deploys an empty file", async ({ skip }) => {
+  skip(!onAwsS3);
   const file = {
     bytes: Buffer.alloc(0),
     hash: createHash("sha256").digest("hex"),

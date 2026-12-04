@@ -16,6 +16,7 @@ import {
   uploadFileWithPostUrl,
   uploadFileWithPutUrl,
 } from "@/storage/testing";
+import { onAwsS3 } from "@/storage/testing-store";
 import { setupRedis } from "@/util/redis/testing";
 
 import { createApp } from "./app";
@@ -207,7 +208,8 @@ describe("api v2", () => {
         );
       });
 
-      it("creates build and secure upload fields", async () => {
+      it("creates build and secure upload fields", async ({ skip }) => {
+        skip(!onAwsS3);
         const image = Buffer.from("secure upload");
         const json = Buffer.from('{"ok":true}');
         const res = await request(app)
